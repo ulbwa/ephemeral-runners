@@ -97,3 +97,59 @@ func TestCPUOvercommitAllowsTwoFourCoreRunners(t *testing.T) {
 		t.Fatalf("drain failed: %v", err)
 	}
 }
+
+func TestPreserveFIFOPositionOnRequeue(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var started []string
+	block := make(chan struct{})
+	firstStarted := make(chan struct{}, 4)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sched := New(context.Background(), 4, 8192, false, func(_ context.Context, req LaunchRequest) error {
+		mu.Lock()
+		started = append(started, req.Job.ScaleSet)
+		mu.Unlock()
+		firstStarted <- struct{}{}
+		<-block
+		return nil
+	}, logger)
+	sched.now = func() time.Time { return now }
+
+	j1 := JobSpec{Key: "org/1core", Target: "org", ScaleSet: "1core", CPUs: 1, MemoryMiB: 2048}
+	j4 := JobSpec{Key: "org/4core", Target: "org", ScaleSet: "4core", CPUs: 4, MemoryMiB: 8192}
+
+	// Fill host capacity (8192 MiB) so queued items stay in the queue while we verify ordering.
+	j2 := JobSpec{Key: "org/2core", Target: "org", ScaleSet: "2core", CPUs: 2, MemoryMiB: 4096}
+	sched.Ensure(j2, 2)
+	<-firstStarted
+	<-firstStarted
+
+	// 4core enqueued first, then 1core behind it.
+	now = now.Add(1 * time.Second)
+	sched.Ensure(j4, 1)
+	now = now.Add(2 * time.Second)
+	sched.Ensure(j1, 1)
+
+	// GitHub drops 4core (5m assignment timeout) and requeues it 10s later.
+	now = now.Add(10 * time.Second)
+	sched.Ensure(j4, 0)
+	now = now.Add(10 * time.Second)
+	sched.Ensure(j4, 1)
+
+	sched.mu.Lock()
+	if len(sched.queue) != 2 || sched.queue[0].job.ScaleSet != "4core" || sched.queue[1].job.ScaleSet != "1core" {
+		t.Fatalf("expected [4core, 1core] in FIFO queue after requeue, got %+v", sched.queue)
+	}
+	if len(sched.droppedTimestamps) != 0 {
+		t.Fatalf("expected droppedTimestamps to be empty after restore, got %d", len(sched.droppedTimestamps))
+	}
+	sched.mu.Unlock()
+
+	close(block)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := sched.Drain(ctx); err != nil {
+		t.Fatalf("drain failed: %v", err)
+	}
+}
