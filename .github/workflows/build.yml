@@ -57,7 +57,7 @@ jobs:
           echo "yq=$(latest mikefarah/yq)" >> "$GITHUB_OUTPUT"
           echo "gh=$(latest cli/cli)" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-image:
     needs: versions
     runs-on: ubuntu-latest
     strategy:
