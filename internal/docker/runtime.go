@@ -34,6 +34,7 @@ type RunRequest struct {
 	DockerCLIPath string
 	JITConfig     string
 	Slot          string
+	CPUs          int
 	CPUSet        string
 	MemoryMiB     int64
 	SwapMiB       int64
@@ -219,6 +220,19 @@ func (r *Runtime) StartRunner(ctx context.Context, req RunRequest) (*Handle, err
 		}
 	}
 
+	resources := container.Resources{
+		Memory:     memBytes,
+		MemorySwap: memSwapBytes,
+	}
+	if req.CPUSet != "" {
+		resources.CpusetCpus = req.CPUSet
+	} else if req.CPUs > 0 {
+		// Overcommit mode: allow bursting up to req.CPUs while guaranteeing fair
+		// relative weight via CFS CPUShares when multiple runners share cores.
+		resources.NanoCPUs = int64(req.CPUs) * 1e9
+		resources.CPUShares = int64(req.CPUs) * 1024
+	}
+
 	resp, err := r.client.ContainerCreate(
 		ctx,
 		&container.Config{
@@ -227,12 +241,8 @@ func (r *Runtime) StartRunner(ctx context.Context, req RunRequest) (*Handle, err
 			Labels: labels,
 		},
 		&container.HostConfig{
-			Mounts: mounts,
-			Resources: container.Resources{
-				CpusetCpus: req.CPUSet,
-				Memory:     memBytes,
-				MemorySwap: memSwapBytes,
-			},
+			Mounts:    mounts,
+			Resources: resources,
 		},
 		nil,
 		nil,
@@ -269,6 +279,14 @@ func (r *Runtime) startDind(ctx context.Context, req RunRequest, labels map[stri
 		return "", "", err
 	}
 
+	dindResources := container.Resources{}
+	if req.CPUSet != "" {
+		dindResources.CpusetCpus = req.CPUSet
+	} else if req.CPUs > 0 {
+		dindResources.NanoCPUs = int64(req.CPUs) * 1e9
+		dindResources.CPUShares = int64(req.CPUs) * 1024
+	}
+
 	dindName := req.RunnerName + "-dind"
 	resp, err := r.client.ContainerCreate(
 		ctx,
@@ -288,9 +306,7 @@ func (r *Runtime) startDind(ctx context.Context, req RunRequest, labels map[stri
 				{Type: mount.TypeVolume, Source: dockerVol, Target: "/var/lib/docker"},
 				{Type: mount.TypeVolume, Source: runVol, Target: dindSocketDir},
 			},
-			Resources: container.Resources{
-				CpusetCpus: req.CPUSet,
-			},
+			Resources: dindResources,
 		},
 		nil,
 		nil,

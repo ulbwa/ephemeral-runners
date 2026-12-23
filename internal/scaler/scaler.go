@@ -101,9 +101,17 @@ func (s *Service) Run(ctx context.Context) error {
 		capacityMiB = s.opts.CapacityMiB
 	}
 
+	effectiveCPUs := int(float64(capacityCPUs) / s.opts.CPUAllocRatio)
+	if effectiveCPUs < capacityCPUs {
+		effectiveCPUs = capacityCPUs
+	}
+	overcommit := s.opts.CPUAllocRatio < 1.0
+
 	s.logger.Info(
 		"host capacity resolved",
 		slog.Int("capacityCPUs", capacityCPUs),
+		slog.Int("effectiveCPUs", effectiveCPUs),
+		slog.Float64("cpuAllocRatio", s.opts.CPUAllocRatio),
 		slog.Int64("capacityMiB", capacityMiB),
 		slog.Int("detectedCPUs", hostCPUs),
 		slog.Int64("detectedMemMiB", hostMemMiB),
@@ -155,8 +163,9 @@ func (s *Service) Run(ctx context.Context) error {
 	runnerCtx := context.WithoutCancel(ctx)
 	sched := scheduler.New(
 		runnerCtx,
-		capacityCPUs,
+		effectiveCPUs,
 		capacityMiB,
+		overcommit,
 		func(rCtx context.Context, req scheduler.LaunchRequest) error {
 			tc := clientsByTarget[req.Job.Target]
 			return s.launchRunner(rCtx, tc, req)
@@ -193,7 +202,7 @@ func (s *Service) Run(ctx context.Context) error {
 				MemoryMiB: spec.MemoryMiB,
 				SwapMiB:   spec.SwapMiB,
 			}
-			maxRunners := maxFit(capacityCPUs, capacityMiB, spec.CPUs, spec.MemoryMiB)
+			maxRunners := maxFit(effectiveCPUs, capacityMiB, spec.CPUs, spec.MemoryMiB)
 			targetClientRef := tc
 			scaleSetID := tc.ids[spec.Name]
 			wg.Go(func() {
@@ -319,6 +328,7 @@ func (s *Service) launchRunner(ctx context.Context, tc *targetClient, req schedu
 		DockerCLIPath: s.opts.DockerCLIPath,
 		JITConfig:     jit.EncodedJITConfig,
 		Slot:          req.Alloc.Slot,
+		CPUs:          req.Job.CPUs,
 		CPUSet:        req.Alloc.CPUSet,
 		MemoryMiB:     req.Alloc.MemMiB,
 		SwapMiB:       req.Alloc.Swap,

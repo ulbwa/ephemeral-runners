@@ -23,11 +23,13 @@ type JobSpec struct {
 
 // Allocation holds the dynamically assigned CPU cores and cache slot name for a job.
 type Allocation struct {
-	Slot   string
-	Cores  []int
-	CPUSet string
-	MemMiB int64
-	Swap   int64
+	Slot     string
+	SlotID   int
+	Cores    []int
+	CPUSet   string
+	MemMiB   int64
+	Swap     int64
+	CPUsUsed int
 }
 
 // LaunchRequest is passed to Launcher when resources are allocated for a job.
@@ -51,9 +53,11 @@ type Scheduler struct {
 	mu           sync.Mutex
 	capacityCPUs int
 	capacityMiB  int64
+	overcommit   bool
 	usedCPUs     int
 	usedMiB      int64
 	coreInUse    []bool
+	slotsInUse   map[int]bool // used in overcommit mode to assign unique cache slots
 	queue        []queueItem
 	running      map[string]int // JobSpec.Key -> count
 	active       int
@@ -65,11 +69,22 @@ type Scheduler struct {
 }
 
 // New constructs a Scheduler with the given host CPU and memory budget.
-func New(ctx context.Context, capacityCPUs int, capacityMiB int64, launcher Launcher, logger *slog.Logger) *Scheduler {
+// When overcommit is true, CPU pinning is disabled so multiple runners can
+// share physical cores via CFS CPUShares and NanoCPUs.
+func New(
+	ctx context.Context,
+	capacityCPUs int,
+	capacityMiB int64,
+	overcommit bool,
+	launcher Launcher,
+	logger *slog.Logger,
+) *Scheduler {
 	return &Scheduler{
 		capacityCPUs: capacityCPUs,
 		capacityMiB:  capacityMiB,
+		overcommit:   overcommit,
 		coreInUse:    make([]bool, capacityCPUs),
+		slotsInUse:   make(map[int]bool),
 		running:      make(map[string]int),
 		launcher:     launcher,
 		logger:       logger,
@@ -167,17 +182,29 @@ func (s *Scheduler) dispatchLocked() {
 			break
 		}
 
-		cores := s.allocCoresLocked(head.job.CPUs)
-		if len(cores) != head.job.CPUs {
-			break
-		}
-
-		alloc := Allocation{
-			Slot:   fmt.Sprintf("%dcore-c%d", head.job.CPUs, cores[0]),
-			Cores:  cores,
-			CPUSet: formatCores(cores),
-			MemMiB: head.job.MemoryMiB,
-			Swap:   head.job.SwapMiB,
+		var alloc Allocation
+		if s.overcommit {
+			slotID := s.allocSlotIDLocked()
+			alloc = Allocation{
+				Slot:     fmt.Sprintf("%dcore-s%d", head.job.CPUs, slotID),
+				SlotID:   slotID,
+				MemMiB:   head.job.MemoryMiB,
+				Swap:     head.job.SwapMiB,
+				CPUsUsed: head.job.CPUs,
+			}
+		} else {
+			cores := s.allocCoresLocked(head.job.CPUs)
+			if len(cores) != head.job.CPUs {
+				break
+			}
+			alloc = Allocation{
+				Slot:     fmt.Sprintf("%dcore-c%d", head.job.CPUs, cores[0]),
+				Cores:    cores,
+				CPUSet:   formatCores(cores),
+				MemMiB:   head.job.MemoryMiB,
+				Swap:     head.job.SwapMiB,
+				CPUsUsed: head.job.CPUs,
+			}
 		}
 
 		s.queue = s.queue[1:]
@@ -237,12 +264,25 @@ func (s *Scheduler) allocCoresLocked(count int) []int {
 	return nil
 }
 
+func (s *Scheduler) allocSlotIDLocked() int {
+	for id := 1; ; id++ {
+		if !s.slotsInUse[id] {
+			s.slotsInUse[id] = true
+			return id
+		}
+	}
+}
+
 func (s *Scheduler) release(job JobSpec, alloc Allocation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, c := range alloc.Cores {
-		s.coreInUse[c] = false
+	if s.overcommit {
+		delete(s.slotsInUse, alloc.SlotID)
+	} else {
+		for _, c := range alloc.Cores {
+			s.coreInUse[c] = false
+		}
 	}
 	s.usedCPUs -= job.CPUs
 	if s.usedCPUs < 0 {

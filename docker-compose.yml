@@ -14,6 +14,7 @@ services:
       # SWAP_RATIO: "0.5"             # 0 disables swap, 0.5 = 50% of runner RAM
       # DEFAULT_CORES: "2"            # default size for ubuntu-latest (clamped if host is smaller)
       # CAPACITY_CPUS: "0"            # 0 = auto-detect via Docker Info
+      # CPU_ALLOC_RATIO: "1.0"        # 0.5 guarantees 50% physical core per runner vCPU (2x overcommit)
       # CAPACITY_MIB: "0"             # 0 = auto-detect via Docker Info
       # PULL_INTERVAL: 10m            # background image refresh (0 disables)
       # CACHE_PRUNE_INTERVAL: 24h     # remove unused ghr-* cache volumes (0 disables)
