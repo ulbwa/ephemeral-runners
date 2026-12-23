@@ -91,5 +91,5 @@ RUN test -n "$RUNNER_VERSION" \
  && mkdir -p /home/runner/work \
  && chown -R runner:runner /home/runner
 
-COPY --chmod=0755 entrypoint.sh /entrypoint.sh
+COPY --chmod=0755 image/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "image/**"
+      - "image.Dockerfile"
       - "cmd/**"
       - "internal/**"
       - "go.mod"
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - "image/**"
+      - "image.Dockerfile"
       - "cmd/**"
       - "internal/**"
       - "go.mod"
@@ -96,7 +98,8 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: image
+          context: .
+          file: image.Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           pull: true
           platforms: linux/amd64
