@@ -111,6 +111,46 @@ func (r *Runtime) PullImages(ctx context.Context, refs []string) {
 	}
 }
 
+// PruneCacheVolumes removes unused ghr-* cache volumes created by the scaler
+// and prunes dangling images. Volumes still attached to any container are skipped.
+func (r *Runtime) PruneCacheVolumes(ctx context.Context) {
+	vols, err := r.client.VolumeList(ctx, volume.ListOptions{
+		Filters: filters.NewArgs(filters.Arg("label", "ephemeral-runners.managed=true")),
+	})
+	if err != nil {
+		r.logger.Warn("cache prune: failed to list volumes", slog.String("error", err.Error()))
+		return
+	}
+
+	removed, skipped := 0, 0
+	for _, v := range vols.Volumes {
+		if ctx.Err() != nil {
+			return
+		}
+		if v == nil || v.Name == "" {
+			continue
+		}
+		containers, err := r.client.ContainerList(ctx, container.ListOptions{
+			All:     true,
+			Filters: filters.NewArgs(filters.Arg("volume", v.Name)),
+		})
+		if err != nil || len(containers) > 0 {
+			skipped++
+			continue
+		}
+		if err := r.client.VolumeRemove(ctx, v.Name, false); err != nil {
+			skipped++
+			continue
+		}
+		removed++
+	}
+
+	if _, err := r.client.ImagesPrune(ctx, filters.NewArgs(filters.Arg("dangling", "true"))); err != nil && ctx.Err() == nil {
+		r.logger.Warn("cache prune: image prune failed", slog.String("error", err.Error()))
+	}
+	r.logger.Info("cache volumes pruned", slog.Int("removed", removed), slog.Int("skipped", skipped))
+}
+
 func (r *Runtime) pullImage(ctx context.Context, ref string) error {
 	r.logger.Info("pulling image", slog.String("image", ref))
 	rc, err := r.client.ImagePull(ctx, ref, image.PullOptions{})

@@ -157,6 +157,15 @@ func (s *Service) Run(ctx context.Context) error {
 		}()
 	}
 
+	// Embedded periodic cleanup of unused ghr-* cache volumes.
+	if s.cfg.CachePruneInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.runPruneLoop(ctx)
+		}()
+	}
+
 	// Start one listener per (target, scaleSet).
 	for _, tc := range s.targets {
 		for _, spec := range specs {
@@ -197,6 +206,19 @@ func (s *Service) runPullLoop(ctx context.Context, images []string) {
 			return
 		case <-ticker.C:
 			s.runtime.PullImages(ctx, images)
+		}
+	}
+}
+
+func (s *Service) runPruneLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.CachePruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runtime.PruneCacheVolumes(ctx)
 		}
 	}
 }

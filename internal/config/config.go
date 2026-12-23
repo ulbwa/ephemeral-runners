@@ -37,6 +37,7 @@ type Config struct {
 	CapacityMiB          int64         `env:"CAPACITY_MIB" default:"0" help:"Override total memory budget in MiB (0 = auto-detect via Docker Info)."`
 	MemoryPerCoreMiB     int64         `env:"MEMORY_PER_CORE_MIB" default:"2048" help:"Memory allocated per vCPU in MiB (2048 default, 4096 matches GitHub larger runners)."`
 	PullInterval         time.Duration `env:"PULL_INTERVAL" default:"10m" help:"Background interval to refresh runner images and prune dangling layers (0 disables)."`
+	CachePruneInterval   time.Duration `env:"CACHE_PRUNE_INTERVAL" default:"24h" help:"Background interval to remove unused ghr-* cache volumes (0 disables)."`
 	DrainSeconds         int           `env:"DRAIN_SECONDS" default:"300" help:"Seconds to wait for active runners on shutdown."`
 	LogLevel             string        `env:"LOG_LEVEL" default:"info" help:"Log level (debug, info, warn, error)."`
 	LogFormat            string        `env:"LOG_FORMAT" default:"text" help:"Log format (text, json)."`
@@ -74,6 +75,9 @@ func (c *Config) Validate() error {
 	}
 	if c.PullInterval < 0 {
 		return errors.New("PULL_INTERVAL cannot be negative")
+	}
+	if c.CachePruneInterval < 0 {
+		return errors.New("CACHE_PRUNE_INTERVAL cannot be negative")
 	}
 	if c.DrainSeconds < 0 {
 		return errors.New("DRAIN_SECONDS cannot be negative")
