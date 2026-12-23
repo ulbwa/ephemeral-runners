@@ -1,0 +1,293 @@
+package docker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
+	"time"
+
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/volume"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
+)
+
+const (
+	dindSocketDir  = "/run/dind"
+	dindSocketPath = "/run/dind/docker.sock"
+	toolCacheDir   = "/opt/hostedtoolcache"
+	dockerGroupID  = "2375"
+)
+
+// RunRequest describes a single ephemeral runner container (plus optional dind sidecar).
+type RunRequest struct {
+	RunnerName    string
+	ScaleSet      string
+	Image         string
+	DindImage     string
+	DockerCLIPath string
+	JITConfig     string
+	Slot          string
+	CPUSet        string
+	MemoryMiB     int64
+	SwapMiB       int64
+}
+
+// Handle identifies the container(s) created for a single runner job.
+type Handle struct {
+	RunnerID string
+	DindID   string
+}
+
+// Runtime manages ephemeral runner containers via the Docker Engine API.
+type Runtime struct {
+	client *client.Client
+	logger *slog.Logger
+}
+
+// NewRuntime creates a Runtime using the standard Docker environment (e.g. DOCKER_HOST or /var/run/docker.sock).
+func NewRuntime(logger *slog.Logger) (*Runtime, error) {
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return nil, fmt.Errorf("create docker client: %w", err)
+	}
+	return &Runtime{client: cli, logger: logger}, nil
+}
+
+// Close closes the underlying Docker API client.
+func (r *Runtime) Close() error {
+	return r.client.Close()
+}
+
+// EnsureImage implements pull-if-missing: if ref is already present locally it
+// returns immediately without contacting the registry; otherwise it pulls ref.
+func (r *Runtime) EnsureImage(ctx context.Context, ref string) error {
+	_, err := r.client.ImageInspect(ctx, ref)
+	if err == nil {
+		return nil
+	}
+	if !errdefs.IsNotFound(err) {
+		return fmt.Errorf("inspect image %q: %w", ref, err)
+	}
+
+	r.logger.Info("image not found locally, pulling", slog.String("image", ref))
+	rc, err := r.client.ImagePull(ctx, ref, image.PullOptions{})
+	if err != nil {
+		return fmt.Errorf("pull image %q: %w", ref, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if _, err := io.Copy(io.Discard, rc); err != nil {
+		return fmt.Errorf("read pull stream for %q: %w", ref, err)
+	}
+	return nil
+}
+
+// StartRunner creates and starts an ephemeral runner container (and optional dind sidecar).
+func (r *Runtime) StartRunner(ctx context.Context, req RunRequest) (*Handle, error) {
+	if err := r.EnsureImage(ctx, req.Image); err != nil {
+		return nil, err
+	}
+
+	handle := &Handle{}
+	labels := map[string]string{
+		"ephemeral-runners.managed":   "true",
+		"ephemeral-runners.scale-set": req.ScaleSet,
+		"ephemeral-runners.slot":      req.Slot,
+		"ephemeral-runners.runner":    req.RunnerName,
+	}
+
+	toolCacheVol := fmt.Sprintf("ghr-%s-toolcache-%s", req.Slot, shortHash(req.Image))
+	if err := r.ensureVolume(ctx, toolCacheVol, labels); err != nil {
+		return nil, err
+	}
+
+	env := []string{
+		"ACTIONS_RUNNER_INPUT_JITCONFIG=" + req.JITConfig,
+	}
+	mounts := []mount.Mount{
+		{
+			Type:   mount.TypeVolume,
+			Source: toolCacheVol,
+			Target: toolCacheDir,
+		},
+	}
+
+	memBytes := req.MemoryMiB * 1024 * 1024
+	memSwapBytes := (req.MemoryMiB + req.SwapMiB) * 1024 * 1024
+
+	if req.DindImage != "" {
+		dindID, dindRunVol, err := r.startDind(ctx, req, labels)
+		if err != nil {
+			return nil, err
+		}
+		handle.DindID = dindID
+		env = append(env, "DOCKER_HOST=unix://"+dindSocketPath)
+		mounts = append(mounts, mount.Mount{
+			Type:   mount.TypeVolume,
+			Source: dindRunVol,
+			Target: dindSocketDir,
+		})
+		if req.DockerCLIPath != "" {
+			mounts = append(mounts, mount.Mount{
+				Type:     mount.TypeBind,
+				Source:   req.DockerCLIPath,
+				Target:   "/usr/local/bin/docker",
+				ReadOnly: true,
+			})
+		}
+	}
+
+	resp, err := r.client.ContainerCreate(
+		ctx,
+		&container.Config{
+			Image:  req.Image,
+			Env:    env,
+			Labels: labels,
+		},
+		&container.HostConfig{
+			Mounts: mounts,
+			Resources: container.Resources{
+				CpusetCpus: req.CPUSet,
+				Memory:     memBytes,
+				MemorySwap: memSwapBytes,
+			},
+		},
+		nil,
+		nil,
+		req.RunnerName,
+	)
+	if err != nil {
+		_ = r.RemoveRunner(context.WithoutCancel(ctx), handle)
+		return nil, fmt.Errorf("create runner container %q: %w", req.RunnerName, err)
+	}
+	handle.RunnerID = resp.ID
+
+	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		_ = r.RemoveRunner(context.WithoutCancel(ctx), handle)
+		return nil, fmt.Errorf("start runner container %q: %w", req.RunnerName, err)
+	}
+	return handle, nil
+}
+
+func (r *Runtime) startDind(ctx context.Context, req RunRequest, labels map[string]string) (string, string, error) {
+	if err := r.EnsureImage(ctx, req.DindImage); err != nil {
+		return "", "", err
+	}
+
+	dockerVol := fmt.Sprintf("ghr-%s-docker", req.Slot)
+	runVol := fmt.Sprintf("ghr-%s-run", req.Slot)
+	if err := r.ensureVolume(ctx, dockerVol, labels); err != nil {
+		return "", "", err
+	}
+	if err := r.ensureVolume(ctx, runVol, labels); err != nil {
+		return "", "", err
+	}
+
+	dindName := req.RunnerName + "-dind"
+	resp, err := r.client.ContainerCreate(
+		ctx,
+		&container.Config{
+			Image: req.DindImage,
+			Cmd: []string{
+				"dockerd",
+				"-H", "unix://" + dindSocketPath,
+				"--group", dockerGroupID,
+				"--tls=false",
+			},
+			Labels: labels,
+		},
+		&container.HostConfig{
+			Privileged: true,
+			Mounts: []mount.Mount{
+				{Type: mount.TypeVolume, Source: dockerVol, Target: "/var/lib/docker"},
+				{Type: mount.TypeVolume, Source: runVol, Target: dindSocketDir},
+			},
+			Resources: container.Resources{
+				CpusetCpus: req.CPUSet,
+			},
+		},
+		nil,
+		nil,
+		dindName,
+	)
+	if err != nil {
+		return "", "", fmt.Errorf("create dind container %q: %w", dindName, err)
+	}
+	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		_ = r.client.ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		return "", "", fmt.Errorf("start dind container %q: %w", dindName, err)
+	}
+	return resp.ID, runVol, nil
+}
+
+// WaitRunner blocks until the runner container exits or ctx is cancelled.
+func (r *Runtime) WaitRunner(ctx context.Context, handle *Handle) (int64, error) {
+	statusCh, errCh := r.client.ContainerWait(ctx, handle.RunnerID, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return -1, err
+		}
+		return 0, nil
+	case res := <-statusCh:
+		if res.Error != nil && res.Error.Message != "" {
+			return res.StatusCode, fmt.Errorf("runner wait error: %s", res.Error.Message)
+		}
+		return res.StatusCode, nil
+	case <-ctx.Done():
+		return -1, ctx.Err()
+	}
+}
+
+// RemoveRunner stops and removes the runner container and its optional dind sidecar.
+func (r *Runtime) RemoveRunner(ctx context.Context, handle *Handle) error {
+	if handle == nil {
+		return nil
+	}
+	removeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var firstErr error
+	for _, id := range []string{handle.RunnerID, handle.DindID} {
+		if id == "" {
+			continue
+		}
+		err := r.client.ContainerRemove(removeCtx, id, container.RemoveOptions{
+			Force:         true,
+			RemoveVolumes: false,
+		})
+		if err != nil && !errdefs.IsNotFound(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (r *Runtime) ensureVolume(ctx context.Context, name string, labels map[string]string) error {
+	_, err := r.client.VolumeInspect(ctx, name)
+	if err == nil {
+		return nil
+	}
+	if !errdefs.IsNotFound(err) {
+		return fmt.Errorf("inspect volume %q: %w", name, err)
+	}
+	_, err = r.client.VolumeCreate(ctx, volume.CreateOptions{
+		Name:   name,
+		Labels: labels,
+	})
+	if err != nil {
+		return fmt.Errorf("create volume %q: %w", name, err)
+	}
+	return nil
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}

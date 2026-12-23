@@ -1,0 +1,43 @@
+{
+  "github": {
+    "url": "https://github.com/YOUR_ORG",
+    "appId": "YOUR_APP_ID",
+    "installationId": 123456789,
+    "privateKeyPath": "/config/app.pem",
+    "runnerGroup": "Default"
+  },
+  "capacityMiB": 8192,
+  "classes": {
+    "1core": {
+      "cpus": 1,
+      "memoryMiB": 2048,
+      "swapMiB": 1024,
+      "slots": 4
+    },
+    "2core": {
+      "cpus": 2,
+      "memoryMiB": 4096,
+      "swapMiB": 2048,
+      "slots": 2
+    },
+    "4core": {
+      "cpus": 4,
+      "memoryMiB": 8192,
+      "swapMiB": 4096,
+      "slots": 1
+    }
+  },
+  "dindImage": "docker:dind",
+  "dockerCLIPath": "/usr/bin/docker",
+  "scaleSets": [
+    {
+      "name": "home-ubuntu-24.04-2core",
+      "image": "ghcr.io/ulbwa/ephemeral-runners:ubuntu-24.04",
+      "class": "2core",
+      "labels": ["home-ubuntu-24.04", "home-ubuntu-latest"]
+    }
+  ],
+  "drainSeconds": 300,
+  "logLevel": "info",
+  "logFormat": "text"
+}
