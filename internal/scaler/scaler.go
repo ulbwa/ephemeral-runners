@@ -20,83 +20,162 @@ import (
 
 const reconnectDelay = 5 * time.Second
 
-// Service manages all configured GitHub Actions Runner Scale Sets and routes
-// scaling events into a shared FIFO scheduler.
-type Service struct {
-	cfg            *config.Config
-	scalesetClient *scaleset.Client
-	runtime        *docker.Runtime
-	logger         *slog.Logger
+type targetClient struct {
+	target config.Target
+	client *scaleset.Client
+	ids    map[string]int
 }
 
-// NewService initializes the GitHub Scale Set API client and Docker runtime.
+// Service manages scale sets across one or more GitHub targets (orgs/repos),
+// sharing a single host budget, FIFO queue, and background image puller.
+type Service struct {
+	cfg     *config.Config
+	targets []*targetClient
+	runtime *docker.Runtime
+	logger  *slog.Logger
+}
+
+// NewService initializes GitHub App clients for every configured target.
 func NewService(cfg *config.Config, runtime *docker.Runtime, logger *slog.Logger) (*Service, error) {
-	keyBytes, err := os.ReadFile(cfg.GitHub.PrivateKeyPath)
+	parsedTargets, err := cfg.ParseTargets()
 	if err != nil {
-		return nil, fmt.Errorf("read private key %q: %w", cfg.GitHub.PrivateKeyPath, err)
+		return nil, err
+	}
+
+	keyBytes, err := os.ReadFile(cfg.GitHubPrivateKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("read private key %q: %w", cfg.GitHubPrivateKeyPath, err)
 	}
 
 	sysInfo := scaleset.SystemInfo{
 		System:    "ephemeral-runners",
 		Subsystem: "scaler",
-		Version:   "0.1.0",
+		Version:   "0.2.0",
 	}
 
-	ssClient, err := scaleset.NewClientWithGitHubApp(
-		scaleset.ClientWithGitHubAppConfig{
-			GitHubConfigURL: cfg.GitHub.URL,
-			GitHubAppAuth: scaleset.GitHubAppAuth{
-				ClientID:       cfg.GitHub.AppID,
-				InstallationID: cfg.GitHub.InstallationID,
-				PrivateKey:     string(keyBytes),
+	targets := make([]*targetClient, 0, len(parsedTargets))
+	for _, t := range parsedTargets {
+		cli, err := scaleset.NewClientWithGitHubApp(
+			scaleset.ClientWithGitHubAppConfig{
+				GitHubConfigURL: t.URL,
+				GitHubAppAuth: scaleset.GitHubAppAuth{
+					ClientID:       cfg.GitHubAppID,
+					InstallationID: t.InstallationID,
+					PrivateKey:     string(keyBytes),
+				},
+				SystemInfo: sysInfo,
 			},
-			SystemInfo: sysInfo,
-		},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create scaleset client: %w", err)
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create scaleset client for %q: %w", t.URL, err)
+		}
+		targets = append(targets, &targetClient{
+			target: t,
+			client: cli,
+			ids:    make(map[string]int),
+		})
 	}
 
 	return &Service{
-		cfg:            cfg,
-		scalesetClient: ssClient,
-		runtime:        runtime,
-		logger:         logger,
+		cfg:     cfg,
+		targets: targets,
+		runtime: runtime,
+		logger:  logger,
 	}, nil
 }
 
-// Run reconciles scale sets, starts one listener per scale set, and drains
-// active runners cleanly when ctx is cancelled.
+// Run detects host resources, reconciles scale sets across all targets, runs
+// background image pulling, listens for jobs, and drains cleanly on shutdown.
 func (s *Service) Run(ctx context.Context) error {
-	runnerGroupID, err := s.resolveRunnerGroupID(ctx)
+	hostCPUs, hostMemMiB, rawMemMiB, err := s.runtime.HostResources(ctx)
 	if err != nil {
 		return err
 	}
 
-	s.cleanupRemovedScaleSets(ctx, runnerGroupID)
+	capacityCPUs := hostCPUs
+	if s.cfg.CapacityCPUs > 0 {
+		capacityCPUs = s.cfg.CapacityCPUs
+	}
+	capacityMiB := hostMemMiB
+	if s.cfg.CapacityMiB > 0 {
+		capacityMiB = s.cfg.CapacityMiB
+	}
 
-	scaleSetIDs := make(map[string]int, len(s.cfg.ScaleSets))
-	for _, ssCfg := range s.cfg.ScaleSets {
-		id, err := s.ensureScaleSet(ctx, runnerGroupID, ssCfg)
+	s.logger.Info(
+		"host capacity resolved",
+		slog.Int("capacityCPUs", capacityCPUs),
+		slog.Int64("capacityMiB", capacityMiB),
+		slog.Int("detectedCPUs", hostCPUs),
+		slog.Int64("detectedRawMemMiB", rawMemMiB),
+		slog.Int64("memoryPerCoreMiB", s.cfg.MemoryPerCoreMiB),
+	)
+
+	specs := s.cfg.BuildScaleSets(capacityCPUs, capacityMiB)
+	if len(specs) == 0 {
+		return fmt.Errorf("host capacity (%d CPU, %d MiB) cannot fit any runner size with MEMORY_PER_CORE_MIB=%d",
+			capacityCPUs, capacityMiB, s.cfg.MemoryPerCoreMiB)
+	}
+
+	clientsByTarget := make(map[string]*targetClient, len(s.targets))
+	for _, tc := range s.targets {
+		clientsByTarget[tc.target.URL] = tc
+		rgID, err := resolveRunnerGroupID(ctx, tc.client, s.cfg.GitHubRunnerGroup)
 		if err != nil {
-			return err
+			return fmt.Errorf("target %q: %w", tc.target.URL, err)
 		}
-		scaleSetIDs[ssCfg.Name] = id
-		s.logger.Info("scale set ready", slog.String("name", ssCfg.Name), slog.Int("id", id), slog.String("class", ssCfg.Class))
+		for _, spec := range specs {
+			id, err := ensureScaleSet(ctx, tc.client, rgID, spec)
+			if err != nil {
+				return fmt.Errorf("target %q: %w", tc.target.URL, err)
+			}
+			tc.ids[spec.Name] = id
+			s.logger.Info("scale set ready",
+				slog.String("target", tc.target.URL),
+				slog.String("name", spec.Name),
+				slog.Int("id", id),
+				slog.Int("cpus", spec.CPUs),
+				slog.Int64("memMiB", spec.MemoryMiB),
+			)
+		}
 	}
 
 	runnerCtx := context.WithoutCancel(ctx)
-	sched := scheduler.New(runnerCtx, s.cfg, func(rCtx context.Context, req scheduler.LaunchRequest) error {
-		return s.launchRunner(rCtx, scaleSetIDs[req.ScaleSet], req)
+	sched := scheduler.New(runnerCtx, capacityCPUs, capacityMiB, func(rCtx context.Context, req scheduler.LaunchRequest) error {
+		tc := clientsByTarget[req.Job.Target]
+		return s.launchRunner(rCtx, tc, req)
 	}, s.logger)
 
 	var wg sync.WaitGroup
-	for _, ssCfg := range s.cfg.ScaleSets {
+
+	// Embedded background image puller (never blocks job scheduling).
+	if s.cfg.PullInterval > 0 {
+		images := s.cfg.UniqueImages(specs)
 		wg.Add(1)
-		go func(cfg config.ScaleSetConfig, id int) {
+		go func() {
 			defer wg.Done()
-			s.runListenerLoop(ctx, cfg, id, sched)
-		}(ssCfg, scaleSetIDs[ssCfg.Name])
+			s.runPullLoop(ctx, images)
+		}()
+	}
+
+	// Start one listener per (target, scaleSet).
+	for _, tc := range s.targets {
+		for _, spec := range specs {
+			job := scheduler.JobSpec{
+				Key:       tc.target.URL + "/" + spec.Name,
+				Target:    tc.target.URL,
+				ScaleSet:  spec.Name,
+				Image:     spec.Image,
+				CPUs:      spec.CPUs,
+				MemoryMiB: spec.MemoryMiB,
+				SwapMiB:   spec.SwapMiB,
+			}
+			maxRunners := maxFit(capacityCPUs, capacityMiB, spec.CPUs, spec.MemoryMiB)
+			wg.Add(1)
+			go func(tc *targetClient, job scheduler.JobSpec, id, maxRunners int) {
+				defer wg.Done()
+				s.runListenerLoop(ctx, tc, job, id, maxRunners, sched)
+			}(tc, job, tc.ids[spec.Name], maxRunners)
+		}
 	}
 
 	<-ctx.Done()
@@ -107,72 +186,37 @@ func (s *Service) Run(ctx context.Context) error {
 	return sched.Drain(drainCtx)
 }
 
-func (s *Service) resolveRunnerGroupID(ctx context.Context) (int, error) {
-	if s.cfg.GitHub.RunnerGroup == scaleset.DefaultRunnerGroup {
-		return 1, nil
-	}
-	rg, err := s.scalesetClient.GetRunnerGroupByName(ctx, s.cfg.GitHub.RunnerGroup)
-	if err != nil {
-		return 0, fmt.Errorf("get runner group %q: %w", s.cfg.GitHub.RunnerGroup, err)
-	}
-	return rg.ID, nil
-}
-
-func (s *Service) cleanupRemovedScaleSets(ctx context.Context, runnerGroupID int) {
-	for _, name := range s.cfg.RemoveScaleSets {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
+func (s *Service) runPullLoop(ctx context.Context, images []string) {
+	// Warm/refresh immediately in the background on startup, then every PullInterval.
+	s.runtime.PullImages(ctx, images)
+	ticker := time.NewTicker(s.cfg.PullInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runtime.PullImages(ctx, images)
 		}
-		existing, err := s.scalesetClient.GetRunnerScaleSet(ctx, runnerGroupID, name)
-		if err != nil || existing == nil {
-			continue
-		}
-		if err := s.scalesetClient.DeleteRunnerScaleSet(ctx, existing.ID); err != nil {
-			s.logger.Warn("failed to delete removed scale set", slog.String("name", name), slog.String("error", err.Error()))
-			continue
-		}
-		s.logger.Info("deleted removed scale set", slog.String("name", name), slog.Int("id", existing.ID))
 	}
 }
 
-func (s *Service) ensureScaleSet(ctx context.Context, runnerGroupID int, ssCfg config.ScaleSetConfig) (int, error) {
-	labels := buildLabels(ssCfg.EffectiveLabels())
-	existing, err := s.scalesetClient.GetRunnerScaleSet(ctx, runnerGroupID, ssCfg.Name)
-	if err == nil && existing != nil {
-		if _, err := s.scalesetClient.UpdateRunnerScaleSet(ctx, existing.ID, &scaleset.RunnerScaleSet{
-			Name:          ssCfg.Name,
-			RunnerGroupID: runnerGroupID,
-			Labels:        labels,
-			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
-		}); err != nil {
-			return 0, fmt.Errorf("update scale set %q: %w", ssCfg.Name, err)
-		}
-		return existing.ID, nil
-	}
-
-	created, err := s.scalesetClient.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
-		Name:          ssCfg.Name,
-		RunnerGroupID: runnerGroupID,
-		Labels:        labels,
-		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
-	})
-	if err != nil {
-		return 0, fmt.Errorf("create scale set %q: %w", ssCfg.Name, err)
-	}
-	return created.ID, nil
-}
-
-func (s *Service) runListenerLoop(ctx context.Context, ssCfg config.ScaleSetConfig, scaleSetID int, sched *scheduler.Scheduler) {
-	maxRunners := s.cfg.Classes[ssCfg.Class].Slots
-	log := s.logger.With(slog.String("scaleSet", ssCfg.Name))
+func (s *Service) runListenerLoop(
+	ctx context.Context,
+	tc *targetClient,
+	job scheduler.JobSpec,
+	scaleSetID int,
+	maxRunners int,
+	sched *scheduler.Scheduler,
+) {
+	log := s.logger.With(slog.String("target", tc.target.URL), slog.String("scaleSet", job.ScaleSet))
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		msgClient, err := s.scalesetClient.MessageSessionClient(ctx, scaleSetID, hostname(ssCfg.Name))
+		msgClient, err := tc.client.MessageSessionClient(ctx, scaleSetID, hostname(job.ScaleSet))
 		if err != nil {
 			log.Warn("create message session failed, reconnecting", slog.String("error", err.Error()), slog.Duration("in", reconnectDelay))
 			sleepCtx(ctx, reconnectDelay)
@@ -192,7 +236,7 @@ func (s *Service) runListenerLoop(ctx context.Context, ssCfg config.ScaleSetConf
 		}
 
 		handler := &scaleHandler{
-			ssCfg:         ssCfg,
+			job:           job,
 			sessionClient: msgClient,
 			scheduler:     sched,
 			logger:        log,
@@ -208,10 +252,11 @@ func (s *Service) runListenerLoop(ctx context.Context, ssCfg config.ScaleSetConf
 	}
 }
 
-func (s *Service) launchRunner(ctx context.Context, scaleSetID int, req scheduler.LaunchRequest) error {
-	runnerName := fmt.Sprintf("%s-%s", strings.TrimPrefix(req.ScaleSet, "home-"), uuid.NewString()[:8])
+func (s *Service) launchRunner(ctx context.Context, tc *targetClient, req scheduler.LaunchRequest) error {
+	scaleSetID := tc.ids[req.Job.ScaleSet]
+	runnerName := fmt.Sprintf("%s-%s", req.Job.ScaleSet, uuid.NewString()[:8])
 
-	jit, err := s.scalesetClient.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{
+	jit, err := tc.client.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{
 		Name: runnerName,
 	}, scaleSetID)
 	if err != nil {
@@ -220,15 +265,15 @@ func (s *Service) launchRunner(ctx context.Context, scaleSetID int, req schedule
 
 	handle, err := s.runtime.StartRunner(ctx, docker.RunRequest{
 		RunnerName:    runnerName,
-		ScaleSet:      req.ScaleSet,
-		Image:         req.Image,
+		ScaleSet:      req.Job.ScaleSet,
+		Image:         req.Job.Image,
 		DindImage:     s.cfg.DindImage,
 		DockerCLIPath: s.cfg.DockerCLIPath,
 		JITConfig:     jit.EncodedJITConfig,
-		Slot:          req.Slot.Name,
-		CPUSet:        req.Slot.CPUSet,
-		MemoryMiB:     req.Slot.MemMiB,
-		SwapMiB:       req.Slot.Swap,
+		Slot:          req.Alloc.Slot,
+		CPUSet:        req.Alloc.CPUSet,
+		MemoryMiB:     req.Alloc.MemMiB,
+		SwapMiB:       req.Alloc.Swap,
 	})
 	if err != nil {
 		return err
@@ -237,7 +282,7 @@ func (s *Service) launchRunner(ctx context.Context, scaleSetID int, req schedule
 		if rmErr := s.runtime.RemoveRunner(context.WithoutCancel(ctx), handle); rmErr != nil {
 			s.logger.Warn("failed to remove runner container", slog.String("runner", runnerName), slog.String("error", rmErr.Error()))
 		} else {
-			s.logger.Info("runner removed", slog.String("runner", runnerName), slog.String("slot", req.Slot.Name))
+			s.logger.Info("runner removed", slog.String("runner", runnerName), slog.String("slot", req.Alloc.Slot))
 		}
 	}()
 
@@ -252,7 +297,7 @@ func (s *Service) launchRunner(ctx context.Context, scaleSetID int, req schedule
 }
 
 type scaleHandler struct {
-	ssCfg         config.ScaleSetConfig
+	job           scheduler.JobSpec
 	sessionClient listener.Client
 	scheduler     *scheduler.Scheduler
 	logger        *slog.Logger
@@ -274,8 +319,7 @@ func (h *scaleHandler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMe
 	}
 
 	for _, jobInfo := range msg.JobStartedMessages {
-		h.logger.Info(
-			"job started",
+		h.logger.Info("job started",
 			slog.String("runner", jobInfo.RunnerName),
 			slog.String("repo", jobInfo.RepositoryName),
 			slog.String("job", jobInfo.JobDisplayName),
@@ -283,8 +327,7 @@ func (h *scaleHandler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMe
 	}
 
 	for _, jobInfo := range msg.JobCompletedMessages {
-		h.logger.Info(
-			"job completed",
+		h.logger.Info("job completed",
 			slog.String("runner", jobInfo.RunnerName),
 			slog.String("repo", jobInfo.RepositoryName),
 			slog.String("job", jobInfo.JobDisplayName),
@@ -293,17 +336,58 @@ func (h *scaleHandler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMe
 	}
 
 	if msg.Statistics != nil {
-		h.scheduler.Ensure(h.ssCfg, msg.Statistics.TotalAssignedJobs)
+		h.scheduler.Ensure(h.job, msg.Statistics.TotalAssignedJobs)
 	}
 	return nil
 }
 
-func buildLabels(names []string) []scaleset.Label {
-	labels := make([]scaleset.Label, len(names))
-	for i, n := range names {
+func resolveRunnerGroupID(ctx context.Context, cli *scaleset.Client, groupName string) (int, error) {
+	if groupName == scaleset.DefaultRunnerGroup {
+		return 1, nil
+	}
+	rg, err := cli.GetRunnerGroupByName(ctx, groupName)
+	if err != nil {
+		return 0, fmt.Errorf("get runner group %q: %w", groupName, err)
+	}
+	return rg.ID, nil
+}
+
+func ensureScaleSet(ctx context.Context, cli *scaleset.Client, runnerGroupID int, spec config.ScaleSetSpec) (int, error) {
+	labels := make([]scaleset.Label, len(spec.Labels))
+	for i, n := range spec.Labels {
 		labels[i] = scaleset.Label{Name: n}
 	}
-	return labels
+	existing, err := cli.GetRunnerScaleSet(ctx, runnerGroupID, spec.Name)
+	if err == nil && existing != nil {
+		if _, err := cli.UpdateRunnerScaleSet(ctx, existing.ID, &scaleset.RunnerScaleSet{
+			Name:          spec.Name,
+			RunnerGroupID: runnerGroupID,
+			Labels:        labels,
+			RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+		}); err != nil {
+			return 0, fmt.Errorf("update scale set %q: %w", spec.Name, err)
+		}
+		return existing.ID, nil
+	}
+	created, err := cli.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
+		Name:          spec.Name,
+		RunnerGroupID: runnerGroupID,
+		Labels:        labels,
+		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("create scale set %q: %w", spec.Name, err)
+	}
+	return created.ID, nil
+}
+
+func maxFit(capCPUs int, capMiB int64, cpus int, memMiB int64) int {
+	byCPU := capCPUs / cpus
+	byMem := int(capMiB / memMiB)
+	if byCPU < byMem {
+		return byCPU
+	}
+	return byMem
 }
 
 func hostname(scaleSetName string) string {
@@ -311,7 +395,7 @@ func hostname(scaleSetName string) string {
 	if err != nil || host == "" {
 		host = "scaler"
 	}
-	return fmt.Sprintf("%s-%s", host, scaleSetName)
+	return fmt.Sprintf("%s-%s", host, strings.TrimSpace(scaleSetName))
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {

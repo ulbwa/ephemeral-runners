@@ -1,60 +1,63 @@
 package config
 
 import (
-	"os"
-	"path/filepath"
+	"slices"
 	"testing"
 )
 
-func TestLoadAndValidate(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	raw := `{
-		"github": {
-			"url": "https://github.com/example/repo",
-			"appId": "12345",
-			"installationId": 67890,
-			"privateKeyPath": "app.pem"
-		},
-		"capacityMiB": 8192,
-		"classes": {
-			"2core": { "cpus": 2, "memoryMiB": 4096, "swapMiB": 2048, "slots": 2 }
-		},
-		"scaleSets": [
-			{ "name": "linux-2core", "image": "ghcr.io/ulbwa/ephemeral-runners:ubuntu-24.04", "class": "2core", "labels": ["linux", "linux-2core"] }
-		]
-	}`
-	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
+func TestParseTargets(t *testing.T) {
+	cfg := &Config{
+		GitHubAppID:      "123",
+		GitHubTargets:    []string{"https://github.com/org-a:111", "https://github.com/user-b/:222"},
+		Prefix:           "selfhosted",
+		ImageRepo:        "ghcr.io/ulbwa/ephemeral-runners",
+		MemoryPerCoreMiB: 2048,
 	}
-
-	cfg, err := Load(cfgPath)
+	targets, err := cfg.ParseTargets()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.GitHub.RunnerGroup != "Default" {
-		t.Fatalf("expected Default runner group, got %q", cfg.GitHub.RunnerGroup)
+	if len(targets) != 2 {
+		t.Fatalf("expected 2 targets, got %d", len(targets))
 	}
-	if want := filepath.Join(dir, "app.pem"); cfg.GitHub.PrivateKeyPath != want {
-		t.Fatalf("expected resolved key path %q, got %q", want, cfg.GitHub.PrivateKeyPath)
+	if targets[0].URL != "https://github.com/org-a" || targets[0].InstallationID != 111 {
+		t.Fatalf("unexpected target[0]: %+v", targets[0])
 	}
-	if cfg.DrainSeconds != 300 {
-		t.Fatalf("expected default drainSeconds 300, got %d", cfg.DrainSeconds)
-	}
-	labels := cfg.ScaleSets[0].EffectiveLabels()
-	if len(labels) != 2 || labels[0] != "linux-2core" || labels[1] != "linux" {
-		t.Fatalf("unexpected labels: %v", labels)
+	if targets[1].URL != "https://github.com/user-b" || targets[1].InstallationID != 222 {
+		t.Fatalf("unexpected target[1]: %+v", targets[1])
 	}
 }
 
-func TestValidateRejectsOversizedClass(t *testing.T) {
+func TestBuildScaleSetsWithMemoryPerCore(t *testing.T) {
+	// 4 vCPU / 8 GiB with 2 GiB per core -> 1core, 2core, 4core.
 	cfg := &Config{
-		GitHub:      GitHubConfig{URL: "https://github.com/org", AppID: "1", InstallationID: 1, PrivateKeyPath: "/app.pem"},
-		CapacityMiB: 2048,
-		Classes:     map[string]Class{"big": {CPUs: 2, MemoryMiB: 4096, Slots: 1}},
-		ScaleSets:   []ScaleSetConfig{{Name: "s", Image: "img", Class: "big"}},
+		Prefix:           "selfhosted",
+		ImageRepo:        "ghcr.io/ulbwa/ephemeral-runners",
+		MemoryPerCoreMiB: 2048,
 	}
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("expected error when class memoryMiB exceeds capacityMiB")
+	specs := cfg.BuildScaleSets(4, 8192)
+	if len(specs) != 9 { // 3 ubuntu versions * 3 sizes
+		t.Fatalf("expected 9 scale sets, got %d", len(specs))
+	}
+
+	var foundLatest bool
+	for _, s := range specs {
+		if s.Name == "selfhosted-ubuntu-24.04-2core" {
+			if slices.Contains(s.Labels, "selfhosted-ubuntu-latest") &&
+				slices.Contains(s.Labels, "selfhosted-ubuntu-24.04") &&
+				slices.Contains(s.Labels, "selfhosted-ubuntu-latest-2core") {
+				foundLatest = true
+			}
+		}
+	}
+	if !foundLatest {
+		t.Fatal("expected selfhosted-ubuntu-24.04-2core to carry latest and default labels")
+	}
+
+	// Same 4 vCPU / 8 GiB host with GitHub ratio (4 GiB per core) -> only 1core and 2core fit.
+	cfg.MemoryPerCoreMiB = 4096
+	specsGH := cfg.BuildScaleSets(4, 8192)
+	if len(specsGH) != 6 { // 3 ubuntu versions * 2 sizes
+		t.Fatalf("expected 6 scale sets with 4096 MiB/core, got %d", len(specsGH))
 	}
 }

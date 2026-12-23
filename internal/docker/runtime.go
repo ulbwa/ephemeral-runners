@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/volume"
@@ -44,13 +46,13 @@ type Handle struct {
 	DindID   string
 }
 
-// Runtime manages ephemeral runner containers via the Docker Engine API.
+// Runtime manages ephemeral runner containers via the local Docker Engine API.
 type Runtime struct {
 	client *client.Client
 	logger *slog.Logger
 }
 
-// NewRuntime creates a Runtime using the standard Docker environment (e.g. DOCKER_HOST or /var/run/docker.sock).
+// NewRuntime creates a Runtime using the standard Docker environment (e.g. /var/run/docker.sock).
 func NewRuntime(logger *slog.Logger) (*Runtime, error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
@@ -64,6 +66,23 @@ func (r *Runtime) Close() error {
 	return r.client.Close()
 }
 
+// HostResources auto-detects available CPUs and total memory (rounded to whole
+// GiB so kernel-reserved ~300 MiB on an 8 GiB VM still fits a 4core/8GiB profile).
+func (r *Runtime) HostResources(ctx context.Context) (cpus int, memMiB int64, rawMemMiB int64, err error) {
+	info, err := r.client.Info(ctx)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("query docker info: %w", err)
+	}
+	rawMemMiB = info.MemTotal / (1024 * 1024)
+	gib := int64(math.Round(float64(info.MemTotal) / (1024 * 1024 * 1024)))
+	if gib < 1 {
+		memMiB = rawMemMiB
+	} else {
+		memMiB = gib * 1024
+	}
+	return info.NCPU, memMiB, rawMemMiB, nil
+}
+
 // EnsureImage implements pull-if-missing: if ref is already present locally it
 // returns immediately without contacting the registry; otherwise it pulls ref.
 func (r *Runtime) EnsureImage(ctx context.Context, ref string) error {
@@ -74,8 +93,26 @@ func (r *Runtime) EnsureImage(ctx context.Context, ref string) error {
 	if !errdefs.IsNotFound(err) {
 		return fmt.Errorf("inspect image %q: %w", ref, err)
 	}
+	return r.pullImage(ctx, ref)
+}
 
-	r.logger.Info("image not found locally, pulling", slog.String("image", ref))
+// PullImages refreshes all listed images in the background and prunes dangling layers.
+func (r *Runtime) PullImages(ctx context.Context, refs []string) {
+	for _, ref := range refs {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := r.pullImage(ctx, ref); err != nil {
+			r.logger.Warn("background image pull failed", slog.String("image", ref), slog.String("error", err.Error()))
+		}
+	}
+	if _, err := r.client.ImagesPrune(ctx, filters.NewArgs(filters.Arg("dangling", "true"))); err != nil && ctx.Err() == nil {
+		r.logger.Warn("background image prune failed", slog.String("error", err.Error()))
+	}
+}
+
+func (r *Runtime) pullImage(ctx context.Context, ref string) error {
+	r.logger.Info("pulling image", slog.String("image", ref))
 	rc, err := r.client.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
 		return fmt.Errorf("pull image %q: %w", ref, err)

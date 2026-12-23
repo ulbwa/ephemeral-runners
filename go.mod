@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/actions/scaleset v0.5.0
+	github.com/alecthomas/kong v1.17.0
 	github.com/docker/docker v28.5.2+incompatible
 	github.com/google/uuid v1.6.0
 )

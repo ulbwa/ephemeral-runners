@@ -3,9 +3,20 @@ services:
     image: ghcr.io/ulbwa/ephemeral-runners:scaler
     restart: unless-stopped
     stop_grace_period: 7m
+    environment:
+      GITHUB_APP_ID: "${GITHUB_APP_ID}"
+      GITHUB_PRIVATE_KEY_PATH: /config/app.pem
+      # Comma-separated list of <url>:<installationId> (orgs and/or repos).
+      GITHUB_TARGETS: "${GITHUB_TARGETS}"
+      # Optional:
+      # PREFIX: selfhosted
+      # MEMORY_PER_CORE_MIB: "2048"   # 4096 matches GitHub larger runners
+      # CAPACITY_CPUS: "0"            # 0 = auto-detect via Docker Info
+      # CAPACITY_MIB: "0"             # 0 = auto-detect via Docker Info
+      # PULL_INTERVAL: 10m            # background image refresh (0 disables)
+      # DIND_IMAGE: docker:dind       # empty disables dind sidecar
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./config.json:/config/config.json:ro
       - ./app.pem:/config/app.pem:ro
     labels:
       - com.centurylinklabs.watchtower.enable=true
@@ -21,26 +32,3 @@ services:
       - WATCHTOWER_CLEANUP=true
       - WATCHTOWER_POLL_INTERVAL=300
       - WATCHTOWER_TIMEOUT=420s
-
-  # Refreshes runner images in the background without blocking queued jobs.
-  # The scaler uses pull-if-missing, so jobs start immediately on the local image
-  # and atomically pick up the new image on the next run after a pull completes.
-  puller:
-    image: docker:cli
-    restart: unless-stopped
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    environment:
-      - PULL_INTERVAL=600
-      - RUNNER_IMAGES=ghcr.io/ulbwa/ephemeral-runners:ubuntu-22.04 ghcr.io/ulbwa/ephemeral-runners:ubuntu-24.04 ghcr.io/ulbwa/ephemeral-runners:ubuntu-26.04 docker:dind
-    command:
-      - sh
-      - -c
-      - |
-        while true; do
-          for img in $$RUNNER_IMAGES; do
-            docker pull -q "$$img" || true
-          done
-          docker image prune -f >/dev/null 2>&1 || true
-          sleep "$$PULL_INTERVAL"
-        done

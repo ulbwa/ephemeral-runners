@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
-	"flag"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"github.com/alecthomas/kong"
 
 	"github.com/ulbwa/ephemeral-runners/internal/config"
 	"github.com/ulbwa/ephemeral-runners/internal/docker"
@@ -16,12 +16,14 @@ import (
 )
 
 func main() {
-	configPath := flag.String("config", "/config/config.json", "Path to JSON config file")
-	flag.Parse()
+	var cfg config.Config
+	kong.Parse(&cfg,
+		kong.Name("scaler"),
+		kong.Description("Self-hosted ephemeral GitHub Actions runner scaler (multi-org, single host)."),
+	)
 
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	if err := cfg.Validate(); err != nil {
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("invalid configuration", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 
@@ -34,7 +36,7 @@ func main() {
 	}
 	defer func() { _ = runtime.Close() }()
 
-	svc, err := scaler.NewService(cfg, runtime, logger)
+	svc, err := scaler.NewService(&cfg, runtime, logger)
 	if err != nil {
 		logger.Error("failed to initialize scaler service", slog.String("error", err.Error()))
 		os.Exit(1)
@@ -44,9 +46,9 @@ func main() {
 	defer stop()
 
 	logger.Info("starting ephemeral runners scaler",
-		slog.String("url", cfg.GitHub.URL),
-		slog.Int("scaleSets", len(cfg.ScaleSets)),
-		slog.Int64("capacityMiB", cfg.CapacityMiB),
+		slog.String("prefix", cfg.Prefix),
+		slog.Int("targets", len(cfg.GitHubTargets)),
+		slog.Duration("pullInterval", cfg.PullInterval),
 	)
 
 	if err := svc.Run(ctx); err != nil {

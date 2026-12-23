@@ -7,52 +7,46 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/ulbwa/ephemeral-runners/internal/config"
 )
 
-func TestStrictFIFOAndCapacity(t *testing.T) {
-	cfg := &config.Config{
-		CapacityMiB: 8192,
-		Classes: map[string]config.Class{
-			"2core": {CPUs: 2, MemoryMiB: 4096, Slots: 2},
-			"4core": {CPUs: 4, MemoryMiB: 8192, Slots: 1},
-		},
-	}
-
+func TestDynamicBudgetAndStrictFIFO(t *testing.T) {
 	var mu sync.Mutex
-	var started []string
+	var started []LaunchRequest
 	block := make(chan struct{})
-	firstStarted := make(chan struct{}, 1)
+	firstStarted := make(chan struct{}, 2)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	sched := New(context.Background(), cfg, func(_ context.Context, req LaunchRequest) error {
+	// 4 vCPU / 8 GiB host
+	sched := New(context.Background(), 4, 8192, func(_ context.Context, req LaunchRequest) error {
 		mu.Lock()
-		started = append(started, req.ScaleSet)
-		n := len(started)
+		started = append(started, req)
 		mu.Unlock()
-		if n == 1 {
-			firstStarted <- struct{}{}
-		}
+		firstStarted <- struct{}{}
 		<-block
 		return nil
 	}, logger)
 
-	ss2 := config.ScaleSetConfig{Name: "s2", Class: "2core", Image: "img"}
-	ss4 := config.ScaleSetConfig{Name: "s4", Class: "4core", Image: "img"}
+	j1 := JobSpec{Key: "org/1core", Target: "org", ScaleSet: "1core", CPUs: 1, MemoryMiB: 2048}
+	j2 := JobSpec{Key: "user/2core", Target: "user", ScaleSet: "2core", CPUs: 2, MemoryMiB: 4096}
+	j4 := JobSpec{Key: "org/4core", Target: "org", ScaleSet: "4core", CPUs: 4, MemoryMiB: 8192}
 
-	// Start one 2core job (uses 4096 MiB), then enqueue a 4core job (needs 8192),
-	// then another 2core job. Strict FIFO must NOT jump the second 2core ahead of 4core.
-	sched.Ensure(ss2, 1)
+	// 1core + 2core should run concurrently across org and user (3 CPU / 6 GiB used).
+	sched.Ensure(j1, 1)
+	<-firstStarted
+	sched.Ensure(j2, 1)
 	<-firstStarted
 
-	sched.Ensure(ss4, 1)
-	sched.Ensure(ss2, 2)
+	// 4core waits at the head of FIFO; a new 1core MUST wait behind it.
+	sched.Ensure(j4, 1)
+	sched.Ensure(j1, 2)
 	time.Sleep(50 * time.Millisecond)
 
 	mu.Lock()
-	if len(started) != 1 || started[0] != "s2" {
-		t.Fatalf("expected only first s2 to start while s4 waits at head of queue, got %v", started)
+	if len(started) != 2 {
+		t.Fatalf("expected 2 concurrent runners (1core + 2core), got %d", len(started))
+	}
+	if started[0].Alloc.CPUSet != "0" || started[1].Alloc.CPUSet != "1,2" {
+		t.Fatalf("unexpected CPU allocations: %q, %q", started[0].Alloc.CPUSet, started[1].Alloc.CPUSet)
 	}
 	mu.Unlock()
 

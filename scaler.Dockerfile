@@ -19,4 +19,4 @@ FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/scaler /scaler
 
-ENTRYPOINT ["/scaler", "-config", "/config/config.json"]
+ENTRYPOINT ["/scaler"]
