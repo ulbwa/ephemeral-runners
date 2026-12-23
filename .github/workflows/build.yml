@@ -1,0 +1,103 @@
+name: Build Runner Images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "image/**"
+      - ".github/workflows/build.yml"
+  pull_request:
+    paths:
+      - "image/**"
+      - ".github/workflows/build.yml"
+  schedule:
+    - cron: "0 3 * * 0" # weekly on Sunday at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.fetch.outputs.runner }}
+      task: ${{ steps.fetch.outputs.task }}
+      just: ${{ steps.fetch.outputs.just }}
+      yq: ${{ steps.fetch.outputs.yq }}
+      gh: ${{ steps.fetch.outputs.gh }}
+    steps:
+      - name: Fetch latest tool versions
+        id: fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest() {
+            local repo="$1"
+            gh api "repos/${repo}/releases/latest" --jq '.tag_name | ltrimstr("v")'
+          }
+
+          echo "runner=$(latest actions/runner)" >> "$GITHUB_OUTPUT"
+          echo "task=$(latest go-task/task)" >> "$GITHUB_OUTPUT"
+          echo "just=$(latest casey/just)" >> "$GITHUB_OUTPUT"
+          echo "yq=$(latest mikefarah/yq)" >> "$GITHUB_OUTPUT"
+          echo "gh=$(latest cli/cli)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: versions
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04", "26.04"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare tags
+        id: tags
+        run: |
+          v="${{ matrix.ubuntu }}"
+          os="ubuntu${v%%.*}"
+          tags="${IMAGE_NAME}:ubuntu-${v}"
+          if [[ "$v" == "24.04" ]]; then
+            tags="${tags}"$'\n'"${IMAGE_NAME}:latest"
+          fi
+          echo "image_os=$os" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          push: ${{ github.event_name != 'pull_request' }}
+          pull: true
+          platforms: linux/amd64
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha,scope=ubuntu-${{ matrix.ubuntu }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=ubuntu-{0}', matrix.ubuntu) || '' }}
+          build-args: |
+            UBUNTU_VERSION=${{ matrix.ubuntu }}
+            IMAGE_OS=${{ steps.tags.outputs.image_os }}
+            RUNNER_VERSION=${{ needs.versions.outputs.runner }}
+            TASK_VERSION=${{ needs.versions.outputs.task }}
+            JUST_VERSION=${{ needs.versions.outputs.just }}
+            YQ_VERSION=${{ needs.versions.outputs.yq }}
+            GH_VERSION=${{ needs.versions.outputs.gh }}
