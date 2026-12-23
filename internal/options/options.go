@@ -34,6 +34,7 @@ type Options struct {
 	DindImage            string        `env:"DIND_IMAGE" default:"docker:dind" help:"Docker-in-Docker sidecar image (empty disables dind)."`
 	DockerCLIPath        string        `env:"DOCKER_CLI_PATH" default:"/usr/bin/docker" help:"Host docker CLI binary bind-mounted into runners when dind is enabled."`
 	CapacityCPUs         int           `env:"CAPACITY_CPUS" default:"0" help:"Override total CPU budget (0 = auto-detect via Docker Info)."`
+	CPUAllocRatio        float64       `env:"CPU_ALLOC_RATIO" default:"1.0" help:"Guaranteed share of a physical core per runner vCPU (1.0 = exclusive pinning, 0.5 = 2x overcommit)."`
 	CapacityMiB          int64         `env:"CAPACITY_MIB" default:"0" help:"Override total memory budget in MiB (0 = auto-detect via Docker Info)."`
 	MemoryPerCoreMiB     int64         `env:"MEMORY_PER_CORE_MIB" default:"2048" help:"Memory allocated per vCPU in MiB (2048 default, 4096 matches GitHub larger runners)."`
 	SwapRatio            float64       `env:"SWAP_RATIO" default:"0.5" help:"Swap allocated relative to runner memory (0 disables swap, 0.5 = 50%, 1.0 = 100%)."`
@@ -68,6 +69,9 @@ func (o *Options) Validate() error {
 	}
 	if o.CapacityCPUs < 0 {
 		return errors.New("capacity cpus cannot be negative")
+	}
+	if o.CPUAllocRatio <= 0 || o.CPUAllocRatio > 1 {
+		return errors.New("cpu alloc ratio must be between 0 (exclusive) and 1 (inclusive)")
 	}
 	if o.CapacityMiB < 0 {
 		return errors.New("capacity mib cannot be negative")
