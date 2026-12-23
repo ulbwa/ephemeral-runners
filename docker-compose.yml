@@ -1,0 +1,37 @@
+services:
+  scaler:
+    image: ghcr.io/ulbwa/ephemeral-runners:scaler
+    restart: unless-stopped
+    stop_grace_period: 7m
+    environment:
+      GITHUB_APP_ID: "${GITHUB_APP_ID}"
+      GITHUB_PRIVATE_KEY_PATH: /secrets/app.pem
+      # Comma-separated list of <url>:<installationId> (orgs and/or repos).
+      GITHUB_TARGETS: "${GITHUB_TARGETS}"
+      # Optional:
+      # PREFIX: selfhosted
+      # MEMORY_PER_CORE_MIB: "2048"   # 4096 matches GitHub larger runners
+      # SWAP_RATIO: "0.5"             # 0 disables swap, 0.5 = 50% of runner RAM
+      # DEFAULT_CORES: "2"            # default size for ubuntu-latest (clamped if host is smaller)
+      # CAPACITY_CPUS: "0"            # 0 = auto-detect via Docker Info
+      # CAPACITY_MIB: "0"             # 0 = auto-detect via Docker Info
+      # PULL_INTERVAL: 10m            # background image refresh (0 disables)
+      # CACHE_PRUNE_INTERVAL: 24h     # remove unused ghr-* cache volumes (0 disables)
+      # DIND_IMAGE: docker:dind       # empty disables dind sidecar
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./app.pem:/secrets/app.pem:ro
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+
+  # Automatically updates the scaler container when a new :scaler image is published.
+  watchtower:
+    image: containrrr/watchtower:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_POLL_INTERVAL=300
+      - WATCHTOWER_TIMEOUT=420s
