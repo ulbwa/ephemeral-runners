@@ -1,4 +1,4 @@
-package config
+package options
 
 import (
 	"errors"
@@ -23,10 +23,10 @@ type Target struct {
 	InstallationID int64
 }
 
-// Config is parsed exclusively from environment variables and CLI flags via kong.
-type Config struct {
+// Options is parsed exclusively from environment variables and CLI flags via kong.
+type Options struct {
 	GitHubAppID          string        `env:"GITHUB_APP_ID" required:"" help:"GitHub App Client ID / App ID."`
-	GitHubPrivateKeyPath string        `env:"GITHUB_PRIVATE_KEY_PATH" default:"/config/app.pem" help:"Path to GitHub App PEM private key."`
+	GitHubPrivateKeyPath string        `env:"GITHUB_PRIVATE_KEY_PATH" default:"/secrets/app.pem" help:"Path to GitHub App PEM private key."`
 	GitHubTargets        []string      `env:"GITHUB_TARGETS" required:"" sep:"," help:"Comma-separated list of <url>:<installationId> targets (orgs or repos)."`
 	GitHubRunnerGroup    string        `env:"GITHUB_RUNNER_GROUP" default:"Default" help:"GitHub Runner Group name."`
 	Prefix               string        `env:"PREFIX" default:"selfhosted" help:"Label prefix for generated scale sets."`
@@ -53,46 +53,47 @@ type ScaleSetSpec struct {
 	Labels    []string
 }
 
-// Validate checks configuration values for consistency.
-func (c *Config) Validate() error {
-	if _, err := c.ParseTargets(); err != nil {
+// Validate checks option values for consistency.
+func (o *Options) Validate() error {
+	if _, err := o.ParseTargets(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(c.Prefix) == "" {
-		return errors.New("PREFIX cannot be empty")
+	if strings.TrimSpace(o.Prefix) == "" {
+		return errors.New("prefix cannot be empty")
 	}
-	if strings.TrimSpace(c.ImageRepo) == "" {
-		return errors.New("IMAGE_REPO cannot be empty")
+	if strings.TrimSpace(o.ImageRepo) == "" {
+		return errors.New("image repo cannot be empty")
 	}
-	if c.CapacityCPUs < 0 {
-		return errors.New("CAPACITY_CPUS cannot be negative")
+	if o.CapacityCPUs < 0 {
+		return errors.New("capacity cpus cannot be negative")
 	}
-	if c.CapacityMiB < 0 {
-		return errors.New("CAPACITY_MIB cannot be negative")
+	if o.CapacityMiB < 0 {
+		return errors.New("capacity mib cannot be negative")
 	}
-	if c.MemoryPerCoreMiB <= 0 {
-		return errors.New("MEMORY_PER_CORE_MIB must be positive")
+	if o.MemoryPerCoreMiB <= 0 {
+		return errors.New("memory per core mib must be positive")
 	}
-	if c.PullInterval < 0 {
-		return errors.New("PULL_INTERVAL cannot be negative")
+	if o.PullInterval < 0 {
+		return errors.New("pull interval cannot be negative")
 	}
-	if c.CachePruneInterval < 0 {
-		return errors.New("CACHE_PRUNE_INTERVAL cannot be negative")
+	if o.CachePruneInterval < 0 {
+		return errors.New("cache prune interval cannot be negative")
 	}
-	if c.DrainSeconds < 0 {
-		return errors.New("DRAIN_SECONDS cannot be negative")
+	if o.DrainSeconds < 0 {
+		return errors.New("drain seconds cannot be negative")
 	}
 	return nil
 }
 
 // ParseTargets parses GITHUB_TARGETS entries of the form <url>:<installationId>.
-func (c *Config) ParseTargets() ([]Target, error) {
-	if len(c.GitHubTargets) == 0 {
-		return nil, errors.New("GITHUB_TARGETS requires at least one <url>:<installationId> entry")
+func (o *Options) ParseTargets() ([]Target, error) {
+	if len(o.GitHubTargets) == 0 {
+		return nil, errors.New("github targets requires at least one <url>:<installationId> entry")
 	}
-	targets := make([]Target, 0, len(c.GitHubTargets))
-	seen := make(map[string]struct{}, len(c.GitHubTargets))
-	for _, raw := range c.GitHubTargets {
+
+	targets := make([]Target, 0, len(o.GitHubTargets))
+	seen := make(map[string]struct{}, len(o.GitHubTargets))
+	for _, raw := range o.GitHubTargets {
 		entry := strings.TrimSpace(raw)
 		if entry == "" {
 			continue
@@ -104,36 +105,36 @@ func (c *Config) ParseTargets() ([]Target, error) {
 		url := strings.TrimRight(strings.TrimSpace(entry[:idx]), "/")
 		idStr := strings.TrimSpace(entry[idx+1:])
 		if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
-			return nil, fmt.Errorf("invalid target URL %q: must start with http:// or https://", url)
+			return nil, fmt.Errorf("invalid target url %q: must start with http:// or https://", url)
 		}
 		id, err := strconv.ParseInt(idStr, 10, 64)
 		if err != nil || id <= 0 {
-			return nil, fmt.Errorf("invalid installationId in target %q", entry)
+			return nil, fmt.Errorf("invalid installation id in target %q", entry)
 		}
 		if _, dup := seen[url]; dup {
-			return nil, fmt.Errorf("duplicate target URL %q", url)
+			return nil, fmt.Errorf("duplicate target url %q", url)
 		}
 		seen[url] = struct{}{}
 		targets = append(targets, Target{URL: url, InstallationID: id})
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("GITHUB_TARGETS requires at least one <url>:<installationId> entry")
+		return nil, errors.New("github targets requires at least one <url>:<installationId> entry")
 	}
 	return targets, nil
 }
 
 // BuildScaleSets generates scale set specs for every Ubuntu version and core
 // size that fits within the provided host CPU and memory budget.
-func (c *Config) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec {
-	var sizes []int
+func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec {
+	sizes := make([]int, 0, len(DefaultCoreSizes))
 	for _, cores := range DefaultCoreSizes {
-		memMiB := int64(cores) * c.MemoryPerCoreMiB
+		memMiB := int64(cores) * o.MemoryPerCoreMiB
 		if cores <= hostCPUs && memMiB <= hostMemMiB {
 			sizes = append(sizes, cores)
 		}
 	}
 	if len(sizes) == 0 {
-		return nil
+		return []ScaleSetSpec{}
 	}
 
 	// Prefer 2core as the default size when it fits; otherwise use the largest available.
@@ -145,16 +146,16 @@ func (c *Config) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec {
 		}
 	}
 
-	prefix := strings.Trim(strings.TrimSpace(c.Prefix), "-")
-	imageRepo := strings.TrimRight(strings.TrimSpace(c.ImageRepo), "/")
+	prefix := strings.Trim(strings.TrimSpace(o.Prefix), "-")
+	imageRepo := strings.TrimRight(strings.TrimSpace(o.ImageRepo), "/")
 
-	var specs []ScaleSetSpec
+	specs := make([]ScaleSetSpec, 0, len(DefaultUbuntuVersions)*len(sizes))
 	for _, ver := range DefaultUbuntuVersions {
 		img := fmt.Sprintf("%s:ubuntu-%s", imageRepo, ver)
 		isLatest := ver == DefaultUbuntuLatest
 
 		for _, cores := range sizes {
-			memMiB := int64(cores) * c.MemoryPerCoreMiB
+			memMiB := int64(cores) * o.MemoryPerCoreMiB
 			name := fmt.Sprintf("%s-ubuntu-%s-%dcore", prefix, ver, cores)
 			labels := []string{name}
 
@@ -182,16 +183,16 @@ func (c *Config) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec {
 }
 
 // UniqueImages returns the deduplicated list of container images referenced by specs plus DindImage.
-func (c *Config) UniqueImages(specs []ScaleSetSpec) []string {
+func (o *Options) UniqueImages(specs []ScaleSetSpec) []string {
 	seen := make(map[string]struct{}, len(specs)+1)
-	var out []string
+	out := make([]string, 0, len(specs)+1)
 	for _, s := range specs {
 		if _, ok := seen[s.Image]; !ok {
 			seen[s.Image] = struct{}{}
 			out = append(out, s.Image)
 		}
 	}
-	if img := strings.TrimSpace(c.DindImage); img != "" {
+	if img := strings.TrimSpace(o.DindImage); img != "" {
 		if _, ok := seen[img]; !ok {
 			out = append(out, img)
 		}

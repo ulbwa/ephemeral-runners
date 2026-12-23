@@ -5,7 +5,7 @@ services:
     stop_grace_period: 7m
     environment:
       GITHUB_APP_ID: "${GITHUB_APP_ID}"
-      GITHUB_PRIVATE_KEY_PATH: /config/app.pem
+      GITHUB_PRIVATE_KEY_PATH: /secrets/app.pem
       # Comma-separated list of <url>:<installationId> (orgs and/or repos).
       GITHUB_TARGETS: "${GITHUB_TARGETS}"
       # Optional:
@@ -18,7 +18,7 @@ services:
       # DIND_IMAGE: docker:dind       # empty disables dind sidecar
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./app.pem:/config/app.pem:ro
+      - ./app.pem:/secrets/app.pem:ro
     labels:
       - com.centurylinklabs.watchtower.enable=true
 

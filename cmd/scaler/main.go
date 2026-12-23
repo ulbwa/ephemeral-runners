@@ -10,33 +10,38 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"github.com/ulbwa/ephemeral-runners/internal/config"
 	"github.com/ulbwa/ephemeral-runners/internal/docker"
+	"github.com/ulbwa/ephemeral-runners/internal/options"
 	"github.com/ulbwa/ephemeral-runners/internal/scaler"
 )
 
 func main() {
-	var cfg config.Config
-	kong.Parse(&cfg,
+	var opts options.Options
+	kong.Parse(
+		&opts,
 		kong.Name("scaler"),
 		kong.Description("Self-hosted ephemeral GitHub Actions runner scaler (multi-org, single host)."),
 	)
 
-	if err := cfg.Validate(); err != nil {
-		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("invalid configuration", slog.String("error", err.Error()))
+	if err := opts.Validate(); err != nil {
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("invalid options", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 
-	logger := newLogger(cfg.LogLevel, cfg.LogFormat)
+	logger := newLogger(opts.LogLevel, opts.LogFormat)
 
 	runtime, err := docker.NewRuntime(logger)
 	if err != nil {
 		logger.Error("failed to initialize docker runtime", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
-	defer func() { _ = runtime.Close() }()
+	defer func() {
+		if closeErr := runtime.Close(); closeErr != nil {
+			logger.Warn("failed to close docker runtime", slog.String("error", closeErr.Error()))
+		}
+	}()
 
-	svc, err := scaler.NewService(&cfg, runtime, logger)
+	svc, err := scaler.NewService(&opts, runtime, logger)
 	if err != nil {
 		logger.Error("failed to initialize scaler service", slog.String("error", err.Error()))
 		os.Exit(1)
@@ -45,10 +50,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("starting ephemeral runners scaler",
-		slog.String("prefix", cfg.Prefix),
-		slog.Int("targets", len(cfg.GitHubTargets)),
-		slog.Duration("pullInterval", cfg.PullInterval),
+	logger.Info(
+		"starting ephemeral runners scaler",
+		slog.String("prefix", opts.Prefix),
+		slog.Int("targets", len(opts.GitHubTargets)),
+		slog.Duration("pullInterval", opts.PullInterval),
 	)
 
 	if err := svc.Run(ctx); err != nil {
@@ -69,9 +75,9 @@ func newLogger(level, format string) *slog.Logger {
 	default:
 		lvl = slog.LevelInfo
 	}
-	opts := &slog.HandlerOptions{Level: lvl}
+	handlerOpts := &slog.HandlerOptions{Level: lvl}
 	if strings.ToLower(format) == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+		return slog.New(slog.NewJSONHandler(os.Stdout, handlerOpts))
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+	return slog.New(slog.NewTextHandler(os.Stdout, handlerOpts))
 }

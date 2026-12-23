@@ -199,9 +199,8 @@ func (s *Scheduler) dispatchLocked() {
 			slog.Int("queue", len(s.queue)),
 		)
 
-		s.wg.Add(1)
-		go func(item queueItem, alloc Allocation, waited time.Duration) {
-			defer s.wg.Done()
+		item := head
+		s.wg.Go(func() {
 			defer s.release(item.job, alloc)
 
 			err := s.launcher(s.baseCtx, LaunchRequest{
@@ -218,7 +217,7 @@ func (s *Scheduler) dispatchLocked() {
 					slog.String("error", err.Error()),
 				)
 			}
-		}(head, alloc, waited)
+		})
 	}
 }
 

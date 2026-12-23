@@ -13,15 +13,15 @@ import (
 	"github.com/actions/scaleset/listener"
 	"github.com/google/uuid"
 
-	"github.com/ulbwa/ephemeral-runners/internal/config"
 	"github.com/ulbwa/ephemeral-runners/internal/docker"
+	"github.com/ulbwa/ephemeral-runners/internal/options"
 	"github.com/ulbwa/ephemeral-runners/internal/scheduler"
 )
 
 const reconnectDelay = 5 * time.Second
 
 type targetClient struct {
-	target config.Target
+	target options.Target
 	client *scaleset.Client
 	ids    map[string]int
 }
@@ -29,22 +29,22 @@ type targetClient struct {
 // Service manages scale sets across one or more GitHub targets (orgs/repos),
 // sharing a single host budget, FIFO queue, and background image puller.
 type Service struct {
-	cfg     *config.Config
+	opts    *options.Options
 	targets []*targetClient
 	runtime *docker.Runtime
 	logger  *slog.Logger
 }
 
-// NewService initializes GitHub App clients for every configured target.
-func NewService(cfg *config.Config, runtime *docker.Runtime, logger *slog.Logger) (*Service, error) {
-	parsedTargets, err := cfg.ParseTargets()
+// NewService initializes GitHub App clients for every target.
+func NewService(opts *options.Options, runtime *docker.Runtime, logger *slog.Logger) (*Service, error) {
+	parsedTargets, err := opts.ParseTargets()
 	if err != nil {
 		return nil, err
 	}
 
-	keyBytes, err := os.ReadFile(cfg.GitHubPrivateKeyPath)
+	keyBytes, err := os.ReadFile(opts.GitHubPrivateKeyPath)
 	if err != nil {
-		return nil, fmt.Errorf("read private key %q: %w", cfg.GitHubPrivateKeyPath, err)
+		return nil, fmt.Errorf("read private key %q: %w", opts.GitHubPrivateKeyPath, err)
 	}
 
 	sysInfo := scaleset.SystemInfo{
@@ -59,7 +59,7 @@ func NewService(cfg *config.Config, runtime *docker.Runtime, logger *slog.Logger
 			scaleset.ClientWithGitHubAppConfig{
 				GitHubConfigURL: t.URL,
 				GitHubAppAuth: scaleset.GitHubAppAuth{
-					ClientID:       cfg.GitHubAppID,
+					ClientID:       opts.GitHubAppID,
 					InstallationID: t.InstallationID,
 					PrivateKey:     string(keyBytes),
 				},
@@ -77,7 +77,7 @@ func NewService(cfg *config.Config, runtime *docker.Runtime, logger *slog.Logger
 	}
 
 	return &Service{
-		cfg:     cfg,
+		opts:    opts,
 		targets: targets,
 		runtime: runtime,
 		logger:  logger,
@@ -93,12 +93,12 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	capacityCPUs := hostCPUs
-	if s.cfg.CapacityCPUs > 0 {
-		capacityCPUs = s.cfg.CapacityCPUs
+	if s.opts.CapacityCPUs > 0 {
+		capacityCPUs = s.opts.CapacityCPUs
 	}
 	capacityMiB := hostMemMiB
-	if s.cfg.CapacityMiB > 0 {
-		capacityMiB = s.cfg.CapacityMiB
+	if s.opts.CapacityMiB > 0 {
+		capacityMiB = s.opts.CapacityMiB
 	}
 
 	s.logger.Info(
@@ -107,19 +107,23 @@ func (s *Service) Run(ctx context.Context) error {
 		slog.Int64("capacityMiB", capacityMiB),
 		slog.Int("detectedCPUs", hostCPUs),
 		slog.Int64("detectedRawMemMiB", rawMemMiB),
-		slog.Int64("memoryPerCoreMiB", s.cfg.MemoryPerCoreMiB),
+		slog.Int64("memoryPerCoreMiB", s.opts.MemoryPerCoreMiB),
 	)
 
-	specs := s.cfg.BuildScaleSets(capacityCPUs, capacityMiB)
+	specs := s.opts.BuildScaleSets(capacityCPUs, capacityMiB)
 	if len(specs) == 0 {
-		return fmt.Errorf("host capacity (%d CPU, %d MiB) cannot fit any runner size with MEMORY_PER_CORE_MIB=%d",
-			capacityCPUs, capacityMiB, s.cfg.MemoryPerCoreMiB)
+		return fmt.Errorf(
+			"host capacity (%d cpu, %d mib) cannot fit any runner size with memory per core %d mib",
+			capacityCPUs,
+			capacityMiB,
+			s.opts.MemoryPerCoreMiB,
+		)
 	}
 
 	clientsByTarget := make(map[string]*targetClient, len(s.targets))
 	for _, tc := range s.targets {
 		clientsByTarget[tc.target.URL] = tc
-		rgID, err := resolveRunnerGroupID(ctx, tc.client, s.cfg.GitHubRunnerGroup)
+		rgID, err := resolveRunnerGroupID(ctx, tc.client, s.opts.GitHubRunnerGroup)
 		if err != nil {
 			return fmt.Errorf("target %q: %w", tc.target.URL, err)
 		}
@@ -129,7 +133,8 @@ func (s *Service) Run(ctx context.Context) error {
 				return fmt.Errorf("target %q: %w", tc.target.URL, err)
 			}
 			tc.ids[spec.Name] = id
-			s.logger.Info("scale set ready",
+			s.logger.Info(
+				"scale set ready",
 				slog.String("target", tc.target.URL),
 				slog.String("name", spec.Name),
 				slog.Int("id", id),
@@ -140,30 +145,32 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	runnerCtx := context.WithoutCancel(ctx)
-	sched := scheduler.New(runnerCtx, capacityCPUs, capacityMiB, func(rCtx context.Context, req scheduler.LaunchRequest) error {
-		tc := clientsByTarget[req.Job.Target]
-		return s.launchRunner(rCtx, tc, req)
-	}, s.logger)
+	sched := scheduler.New(
+		runnerCtx,
+		capacityCPUs,
+		capacityMiB,
+		func(rCtx context.Context, req scheduler.LaunchRequest) error {
+			tc := clientsByTarget[req.Job.Target]
+			return s.launchRunner(rCtx, tc, req)
+		},
+		s.logger,
+	)
 
 	var wg sync.WaitGroup
 
 	// Embedded background image puller (never blocks job scheduling).
-	if s.cfg.PullInterval > 0 {
-		images := s.cfg.UniqueImages(specs)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	if s.opts.PullInterval > 0 {
+		images := s.opts.UniqueImages(specs)
+		wg.Go(func() {
 			s.runPullLoop(ctx, images)
-		}()
+		})
 	}
 
 	// Embedded periodic cleanup of unused ghr-* cache volumes.
-	if s.cfg.CachePruneInterval > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	if s.opts.CachePruneInterval > 0 {
+		wg.Go(func() {
 			s.runPruneLoop(ctx)
-		}()
+		})
 	}
 
 	// Start one listener per (target, scaleSet).
@@ -179,18 +186,25 @@ func (s *Service) Run(ctx context.Context) error {
 				SwapMiB:   spec.SwapMiB,
 			}
 			maxRunners := maxFit(capacityCPUs, capacityMiB, spec.CPUs, spec.MemoryMiB)
-			wg.Add(1)
-			go func(tc *targetClient, job scheduler.JobSpec, id, maxRunners int) {
-				defer wg.Done()
-				s.runListenerLoop(ctx, tc, job, id, maxRunners, sched)
-			}(tc, job, tc.ids[spec.Name], maxRunners)
+			targetClientRef := tc
+			scaleSetID := tc.ids[spec.Name]
+			wg.Go(func() {
+				s.runListenerLoop(
+					ctx,
+					targetClientRef,
+					job,
+					scaleSetID,
+					maxRunners,
+					sched,
+				)
+			})
 		}
 	}
 
 	<-ctx.Done()
 	wg.Wait()
 
-	drainCtx, cancel := context.WithTimeout(context.Background(), time.Duration(s.cfg.DrainSeconds)*time.Second)
+	drainCtx, cancel := context.WithTimeout(context.Background(), time.Duration(s.opts.DrainSeconds)*time.Second)
 	defer cancel()
 	return sched.Drain(drainCtx)
 }
@@ -198,7 +212,7 @@ func (s *Service) Run(ctx context.Context) error {
 func (s *Service) runPullLoop(ctx context.Context, images []string) {
 	// Warm/refresh immediately in the background on startup, then every PullInterval.
 	s.runtime.PullImages(ctx, images)
-	ticker := time.NewTicker(s.cfg.PullInterval)
+	ticker := time.NewTicker(s.opts.PullInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -211,7 +225,7 @@ func (s *Service) runPullLoop(ctx context.Context, images []string) {
 }
 
 func (s *Service) runPruneLoop(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.CachePruneInterval)
+	ticker := time.NewTicker(s.opts.CachePruneInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -251,7 +265,9 @@ func (s *Service) runListenerLoop(
 			Logger:     log,
 		})
 		if err != nil {
-			_ = msgClient.Close(context.WithoutCancel(ctx))
+			if closeErr := msgClient.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				log.Debug("close message session failed", slog.String("error", closeErr.Error()))
+			}
 			log.Error("create listener failed", slog.String("error", err.Error()))
 			sleepCtx(ctx, reconnectDelay)
 			continue
@@ -265,11 +281,13 @@ func (s *Service) runListenerLoop(
 		}
 
 		err = l.Run(ctx, handler)
-		_ = msgClient.Close(context.WithoutCancel(ctx))
+		if closeErr := msgClient.Close(context.WithoutCancel(ctx)); closeErr != nil && ctx.Err() == nil {
+			log.Debug("close message session failed", slog.String("error", closeErr.Error()))
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		log.Warn("listener failed, reconnecting", slog.String("error", fmt.Sprint(err)), slog.Duration("in", reconnectDelay))
+		log.Warn("listener failed, reconnecting", slog.String("error", err.Error()), slog.Duration("in", reconnectDelay))
 		sleepCtx(ctx, reconnectDelay)
 	}
 }
@@ -289,8 +307,8 @@ func (s *Service) launchRunner(ctx context.Context, tc *targetClient, req schedu
 		RunnerName:    runnerName,
 		ScaleSet:      req.Job.ScaleSet,
 		Image:         req.Job.Image,
-		DindImage:     s.cfg.DindImage,
-		DockerCLIPath: s.cfg.DockerCLIPath,
+		DindImage:     s.opts.DindImage,
+		DockerCLIPath: s.opts.DockerCLIPath,
 		JITConfig:     jit.EncodedJITConfig,
 		Slot:          req.Alloc.Slot,
 		CPUSet:        req.Alloc.CPUSet,
@@ -374,7 +392,7 @@ func resolveRunnerGroupID(ctx context.Context, cli *scaleset.Client, groupName s
 	return rg.ID, nil
 }
 
-func ensureScaleSet(ctx context.Context, cli *scaleset.Client, runnerGroupID int, spec config.ScaleSetSpec) (int, error) {
+func ensureScaleSet(ctx context.Context, cli *scaleset.Client, runnerGroupID int, spec options.ScaleSetSpec) (int, error) {
 	labels := make([]scaleset.Label, len(spec.Labels))
 	for i, n := range spec.Labels {
 		labels[i] = scaleset.Label{Name: n}

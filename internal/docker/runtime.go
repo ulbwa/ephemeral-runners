@@ -134,11 +134,17 @@ func (r *Runtime) PruneCacheVolumes(ctx context.Context) {
 			All:     true,
 			Filters: filters.NewArgs(filters.Arg("volume", v.Name)),
 		})
-		if err != nil || len(containers) > 0 {
+		if err != nil {
+			r.logger.Debug("cache prune: failed to check volume usage", slog.String("volume", v.Name), slog.String("error", err.Error()))
+			skipped++
+			continue
+		}
+		if len(containers) > 0 {
 			skipped++
 			continue
 		}
 		if err := r.client.VolumeRemove(ctx, v.Name, false); err != nil {
+			r.logger.Debug("cache prune: failed to remove volume", slog.String("volume", v.Name), slog.String("error", err.Error()))
 			skipped++
 			continue
 		}
@@ -240,13 +246,17 @@ func (r *Runtime) StartRunner(ctx context.Context, req RunRequest) (*Handle, err
 		req.RunnerName,
 	)
 	if err != nil {
-		_ = r.RemoveRunner(context.WithoutCancel(ctx), handle)
+		if rmErr := r.RemoveRunner(context.WithoutCancel(ctx), handle); rmErr != nil {
+			r.logger.Warn("failed to clean up after create error", slog.String("runner", req.RunnerName), slog.String("error", rmErr.Error()))
+		}
 		return nil, fmt.Errorf("create runner container %q: %w", req.RunnerName, err)
 	}
 	handle.RunnerID = resp.ID
 
 	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = r.RemoveRunner(context.WithoutCancel(ctx), handle)
+		if rmErr := r.RemoveRunner(context.WithoutCancel(ctx), handle); rmErr != nil {
+			r.logger.Warn("failed to clean up after start error", slog.String("runner", req.RunnerName), slog.String("error", rmErr.Error()))
+		}
 		return nil, fmt.Errorf("start runner container %q: %w", req.RunnerName, err)
 	}
 	return handle, nil
@@ -297,7 +307,9 @@ func (r *Runtime) startDind(ctx context.Context, req RunRequest, labels map[stri
 		return "", "", fmt.Errorf("create dind container %q: %w", dindName, err)
 	}
 	if err := r.client.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		_ = r.client.ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		if rmErr := r.client.ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true}); rmErr != nil {
+			r.logger.Warn("failed to remove failed dind container", slog.String("dind", dindName), slog.String("error", rmErr.Error()))
+		}
 		return "", "", fmt.Errorf("start dind container %q: %w", dindName, err)
 	}
 	return resp.ID, runVol, nil
