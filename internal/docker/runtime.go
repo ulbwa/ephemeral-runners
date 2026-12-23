@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -66,21 +65,15 @@ func (r *Runtime) Close() error {
 	return r.client.Close()
 }
 
-// HostResources auto-detects available CPUs and total memory (rounded to whole
-// GiB so kernel-reserved ~300 MiB on an 8 GiB VM still fits a 4core/8GiB profile).
-func (r *Runtime) HostResources(ctx context.Context) (cpus int, memMiB int64, rawMemMiB int64, err error) {
+// HostResources auto-detects available CPUs and exact total memory in MiB
+// without rounding up so the scheduler never overcommits host RAM.
+func (r *Runtime) HostResources(ctx context.Context) (cpus int, memMiB int64, err error) {
 	info, err := r.client.Info(ctx)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("query docker info: %w", err)
+		return 0, 0, fmt.Errorf("query docker info: %w", err)
 	}
-	rawMemMiB = info.MemTotal / (1024 * 1024)
-	gib := int64(math.Round(float64(info.MemTotal) / (1024 * 1024 * 1024)))
-	if gib < 1 {
-		memMiB = rawMemMiB
-	} else {
-		memMiB = gib * 1024
-	}
-	return info.NCPU, memMiB, rawMemMiB, nil
+	memMiB = info.MemTotal / (1024 * 1024)
+	return info.NCPU, memMiB, nil
 }
 
 // EnsureImage implements pull-if-missing: if ref is already present locally it

@@ -36,6 +36,8 @@ type Options struct {
 	CapacityCPUs         int           `env:"CAPACITY_CPUS" default:"0" help:"Override total CPU budget (0 = auto-detect via Docker Info)."`
 	CapacityMiB          int64         `env:"CAPACITY_MIB" default:"0" help:"Override total memory budget in MiB (0 = auto-detect via Docker Info)."`
 	MemoryPerCoreMiB     int64         `env:"MEMORY_PER_CORE_MIB" default:"2048" help:"Memory allocated per vCPU in MiB (2048 default, 4096 matches GitHub larger runners)."`
+	SwapRatio            float64       `env:"SWAP_RATIO" default:"0.5" help:"Swap allocated relative to runner memory (0 disables swap, 0.5 = 50%, 1.0 = 100%)."`
+	DefaultCores         int           `env:"DEFAULT_CORES" default:"2" help:"Default vCPU size for <prefix>-ubuntu-latest and <prefix>-ubuntu-<ver> (clamped with warning if larger than host)."`
 	PullInterval         time.Duration `env:"PULL_INTERVAL" default:"10m" help:"Background interval to refresh runner images and prune dangling layers (0 disables)."`
 	CachePruneInterval   time.Duration `env:"CACHE_PRUNE_INTERVAL" default:"24h" help:"Background interval to remove unused ghr-* cache volumes (0 disables)."`
 	DrainSeconds         int           `env:"DRAIN_SECONDS" default:"300" help:"Seconds to wait for active runners on shutdown."`
@@ -72,6 +74,12 @@ func (o *Options) Validate() error {
 	}
 	if o.MemoryPerCoreMiB <= 0 {
 		return errors.New("memory per core mib must be positive")
+	}
+	if o.SwapRatio < 0 {
+		return errors.New("swap ratio cannot be negative")
+	}
+	if o.DefaultCores <= 0 {
+		return errors.New("default cores must be positive")
 	}
 	if o.PullInterval < 0 {
 		return errors.New("pull interval cannot be negative")
@@ -125,7 +133,9 @@ func (o *Options) ParseTargets() ([]Target, error) {
 
 // BuildScaleSets generates scale set specs for every Ubuntu version and core
 // size that fits within the provided host CPU and memory budget.
-func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec {
+// It also returns the effective default core size and whether DefaultCores was
+// clamped down to fit the host.
+func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) ([]ScaleSetSpec, int, bool) {
 	sizes := make([]int, 0, len(DefaultCoreSizes))
 	for _, cores := range DefaultCoreSizes {
 		memMiB := int64(cores) * o.MemoryPerCoreMiB
@@ -134,16 +144,21 @@ func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec 
 		}
 	}
 	if len(sizes) == 0 {
-		return []ScaleSetSpec{}
+		return []ScaleSetSpec{}, 0, false
 	}
 
-	// Prefer 2core as the default size when it fits; otherwise use the largest available.
-	defaultCores := sizes[len(sizes)-1]
+	maxCores := sizes[len(sizes)-1]
+	defaultCores := 0
 	for _, cores := range sizes {
-		if cores == 2 {
-			defaultCores = 2
+		if cores == o.DefaultCores {
+			defaultCores = cores
 			break
 		}
+	}
+	clamped := false
+	if defaultCores == 0 {
+		defaultCores = maxCores
+		clamped = true
 	}
 
 	prefix := strings.Trim(strings.TrimSpace(o.Prefix), "-")
@@ -156,6 +171,7 @@ func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec 
 
 		for _, cores := range sizes {
 			memMiB := int64(cores) * o.MemoryPerCoreMiB
+			swapMiB := int64(float64(memMiB) * o.SwapRatio)
 			name := fmt.Sprintf("%s-ubuntu-%s-%dcore", prefix, ver, cores)
 			labels := []string{name}
 
@@ -174,12 +190,12 @@ func (o *Options) BuildScaleSets(hostCPUs int, hostMemMiB int64) []ScaleSetSpec 
 				Image:     img,
 				CPUs:      cores,
 				MemoryMiB: memMiB,
-				SwapMiB:   memMiB / 2,
+				SwapMiB:   swapMiB,
 				Labels:    labels,
 			})
 		}
 	}
-	return specs
+	return specs, defaultCores, clamped
 }
 
 // UniqueImages returns the deduplicated list of container images referenced by specs plus DindImage.

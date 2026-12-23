@@ -87,7 +87,7 @@ func NewService(opts *options.Options, runtime *docker.Runtime, logger *slog.Log
 // Run detects host resources, reconciles scale sets across all targets, runs
 // background image pulling, listens for jobs, and drains cleanly on shutdown.
 func (s *Service) Run(ctx context.Context) error {
-	hostCPUs, hostMemMiB, rawMemMiB, err := s.runtime.HostResources(ctx)
+	hostCPUs, hostMemMiB, err := s.runtime.HostResources(ctx)
 	if err != nil {
 		return err
 	}
@@ -106,17 +106,25 @@ func (s *Service) Run(ctx context.Context) error {
 		slog.Int("capacityCPUs", capacityCPUs),
 		slog.Int64("capacityMiB", capacityMiB),
 		slog.Int("detectedCPUs", hostCPUs),
-		slog.Int64("detectedRawMemMiB", rawMemMiB),
+		slog.Int64("detectedMemMiB", hostMemMiB),
 		slog.Int64("memoryPerCoreMiB", s.opts.MemoryPerCoreMiB),
+		slog.Float64("swapRatio", s.opts.SwapRatio),
 	)
 
-	specs := s.opts.BuildScaleSets(capacityCPUs, capacityMiB)
+	specs, effectiveDefaultCores, clamped := s.opts.BuildScaleSets(capacityCPUs, capacityMiB)
 	if len(specs) == 0 {
 		return fmt.Errorf(
 			"host capacity (%d cpu, %d mib) cannot fit any runner size with memory per core %d mib",
 			capacityCPUs,
 			capacityMiB,
 			s.opts.MemoryPerCoreMiB,
+		)
+	}
+	if clamped {
+		s.logger.Warn(
+			"DEFAULT_CORES does not fit host capacity, falling back to largest available size",
+			slog.Int("requestedCores", s.opts.DefaultCores),
+			slog.Int("effectiveCores", effectiveDefaultCores),
 		)
 	}
 

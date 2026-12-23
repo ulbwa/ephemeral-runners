@@ -11,6 +11,8 @@ services:
       # Optional:
       # PREFIX: selfhosted
       # MEMORY_PER_CORE_MIB: "2048"   # 4096 matches GitHub larger runners
+      # SWAP_RATIO: "0.5"             # 0 disables swap, 0.5 = 50% of runner RAM
+      # DEFAULT_CORES: "2"            # default size for ubuntu-latest (clamped if host is smaller)
       # CAPACITY_CPUS: "0"            # 0 = auto-detect via Docker Info
       # CAPACITY_MIB: "0"             # 0 = auto-detect via Docker Info
       # PULL_INTERVAL: 10m            # background image refresh (0 disables)

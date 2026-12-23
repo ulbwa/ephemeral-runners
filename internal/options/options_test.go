@@ -12,6 +12,8 @@ func TestParseTargets(t *testing.T) {
 		Prefix:           "selfhosted",
 		ImageRepo:        "ghcr.io/ulbwa/ephemeral-runners",
 		MemoryPerCoreMiB: 2048,
+		SwapRatio:        0.5,
+		DefaultCores:     2,
 	}
 	targets, err := opts.ParseTargets()
 	if err != nil {
@@ -28,21 +30,29 @@ func TestParseTargets(t *testing.T) {
 	}
 }
 
-func TestBuildScaleSetsWithMemoryPerCore(t *testing.T) {
+func TestBuildScaleSetsWithMemoryPerCoreAndSwapRatio(t *testing.T) {
 	// 4 vCPU / 8 GiB with 2 GiB per core -> 1core, 2core, 4core.
 	opts := &Options{
 		Prefix:           "selfhosted",
 		ImageRepo:        "ghcr.io/ulbwa/ephemeral-runners",
 		MemoryPerCoreMiB: 2048,
+		SwapRatio:        0.5,
+		DefaultCores:     2,
 	}
-	specs := opts.BuildScaleSets(4, 8192)
+	specs, effectiveDefault, clamped := opts.BuildScaleSets(4, 8192)
 	if len(specs) != 9 { // 3 ubuntu versions * 3 sizes
 		t.Fatalf("expected 9 scale sets, got %d", len(specs))
+	}
+	if effectiveDefault != 2 || clamped {
+		t.Fatalf("expected effective default 2 (clamped=false), got %d (clamped=%v)", effectiveDefault, clamped)
 	}
 
 	var foundLatest bool
 	for _, s := range specs {
 		if s.Name == "selfhosted-ubuntu-24.04-2core" {
+			if s.SwapMiB != 2048 {
+				t.Fatalf("expected 2048 MiB swap for 4096 MiB RAM at ratio 0.5, got %d", s.SwapMiB)
+			}
 			if slices.Contains(s.Labels, "selfhosted-ubuntu-latest") &&
 				slices.Contains(s.Labels, "selfhosted-ubuntu-24.04") &&
 				slices.Contains(s.Labels, "selfhosted-ubuntu-latest-2core") {
@@ -56,8 +66,18 @@ func TestBuildScaleSetsWithMemoryPerCore(t *testing.T) {
 
 	// Same 4 vCPU / 8 GiB host with GitHub ratio (4 GiB per core) -> only 1core and 2core fit.
 	opts.MemoryPerCoreMiB = 4096
-	specsGH := opts.BuildScaleSets(4, 8192)
+	opts.SwapRatio = 0
+	opts.DefaultCores = 8
+	specsGH, effectiveGH, clampedGH := opts.BuildScaleSets(4, 8192)
 	if len(specsGH) != 6 { // 3 ubuntu versions * 2 sizes
 		t.Fatalf("expected 6 scale sets with 4096 MiB/core, got %d", len(specsGH))
+	}
+	if effectiveGH != 2 || !clampedGH {
+		t.Fatalf("expected default 8 to be clamped to 2 (clamped=true), got %d (clamped=%v)", effectiveGH, clampedGH)
+	}
+	for _, s := range specsGH {
+		if s.SwapMiB != 0 {
+			t.Fatalf("expected 0 swap with SwapRatio=0, got %d", s.SwapMiB)
+		}
 	}
 }
